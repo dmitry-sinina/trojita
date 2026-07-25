@@ -25,10 +25,9 @@
 #define MESSAGESOURCEWIDGET_H
 
 #include <QWidget>
-#include "Gui/FindBarMixin.h"
 
 class QModelIndex;
-class QWebView;
+class QPlainTextEdit;
 
 namespace Imap
 {
@@ -43,7 +42,12 @@ namespace Gui
 
 class Spinner;
 
-class MessageSourceWidget : public QWidget, private FindBarMixin
+/** @short Show the raw RFC822 source of a message
+
+The source is plain text, so it is displayed with a plain QPlainTextEdit rather
+than a web engine -- no HTML rendering is involved or wanted here.
+*/
+class MessageSourceWidget : public QWidget
 {
     Q_OBJECT
 public:
@@ -56,9 +60,8 @@ private slots:
 private:
     Imap::Mailbox::FullMessageCombiner *m_combiner;
     Spinner *m_loadingSpinner;
-    QWebView *m_widget;
+    QPlainTextEdit *m_widget;
 };
 
 }
-
-#endif // MESSAGESOURCEWIDGET_H
+#endif

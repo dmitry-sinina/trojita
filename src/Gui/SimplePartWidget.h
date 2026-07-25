@@ -75,6 +75,9 @@ signals:
     void linkHovered(const QString &link, const QString &title, const QString &textContent);
 private:
     QPersistentModelIndex m_partIndex;
+    // Cache of the rendered plain text, kept current for quoteMe() because
+    // QtWebEngine cannot produce it synchronously (unused by the WebKit backend).
+    QString m_cachedText;
     QAction *m_savePart;
     QAction *m_saveMessage;
     QAction *m_findAction;

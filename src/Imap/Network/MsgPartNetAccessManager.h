@@ -40,6 +40,11 @@ class MsgPartNetAccessManager : public QNetworkAccessManager
 public:
     explicit MsgPartNetAccessManager(QObject *parent=nullptr);
     void setModelMessage(const QModelIndex &message);
+    QModelIndex modelMessage() const;
+    bool areExternalsEnabled() const;
+    /** @short Emit requestingExternal(); used by the QtWebEngine interceptor, which
+        is the external-content chokepoint when rendering via WebEngine. */
+    void emitRequestingExternal(const QUrl &url);
     static QModelIndex pathToPart(const QModelIndex &message, const QByteArray &path);
     static QModelIndex cidToPart(const QModelIndex &rootIndex, const QByteArray &cid);
     QString translateToSupportedMimeType(const QString &originalMimeType) const;

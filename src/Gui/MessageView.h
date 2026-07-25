@@ -39,7 +39,6 @@ class QSettings;
 class QStackedLayout;
 class QTimer;
 class QUrl;
-class QWebView;
 
 namespace Cryptography {
 class MessageModel;
@@ -149,7 +148,7 @@ private:
     QSettings *m_settings;
     Plugins::PluginManager *m_pluginManager;
     TagHandler m_taghandler;
-    QSet<QWebView*> m_loadingItems;
+    QSet<EmbeddedWebView*> m_loadingItems;
 
     std::vector<QMetaObject::Connection> m_waitingMessageConns;
 

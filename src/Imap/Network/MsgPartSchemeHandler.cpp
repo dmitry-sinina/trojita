@@ -1,0 +1,192 @@
+/* Copyright (C) 2006 - 2014 Jan Kundrát <jkt@flaska.net>
+
+   This file is part of the Trojita Qt IMAP e-mail client,
+   http://trojita.flaska.net/
+
+   This program is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License as
+   published by the Free Software Foundation; either version 2 of
+   the License or (at your option) version 3 or any later version
+   accepted by the membership of KDE e.V. (or its successor approved
+   by the membership of KDE e.V.), which shall act as a proxy
+   defined in Section 14 of version 3 of the license.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+#include <QBuffer>
+#include <QDebug>
+#include <QTimer>
+#include <QWebEngineUrlRequestInfo>
+#include <QWebEngineUrlRequestJob>
+
+#include "MsgPartSchemeHandler.h"
+#include "MsgPartNetAccessManager.h"
+#include "Imap/Model/ItemRoles.h"
+
+namespace Imap
+{
+namespace Network
+{
+
+MsgPartSchemeHandler::MsgPartSchemeHandler(MsgPartNetAccessManager *nam, QObject *parent):
+    QWebEngineUrlSchemeHandler(parent), m_nam(nam)
+{
+}
+
+void MsgPartSchemeHandler::requestStarted(QWebEngineUrlRequestJob *job)
+{
+    const QModelIndex message = m_nam->modelMessage();
+    if (!message.isValid()) {
+        // The message got removed in the meanwhile
+        job->fail(QWebEngineUrlRequestJob::RequestFailed);
+        return;
+    }
+
+    const QUrl url = job->requestUrl();
+    QModelIndex part;
+
+    if (url.scheme() == QLatin1String("trojita-imap") && url.host() == QLatin1String("msg")) {
+        // Internal Trojita reference
+        part = MsgPartNetAccessManager::pathToPart(message, url.path().toUtf8());
+    } else if (url.scheme() == QLatin1String("cid")) {
+        // The cid: scheme for cross-part references
+        QByteArray cid = url.path().toUtf8();
+        if (!cid.startsWith("<"))
+            cid = QByteArray("<") + cid;
+        if (!cid.endsWith(">"))
+            cid += ">";
+        part = MsgPartNetAccessManager::cidToPart(message, cid);
+    } else {
+        qDebug() << "MsgPartSchemeHandler: unsupported URL" << url;
+        job->fail(QWebEngineUrlRequestJob::UrlNotFound);
+        return;
+    }
+
+    if (!part.isValid()) {
+        qDebug() << "MsgPartSchemeHandler: no such part" << url;
+        job->fail(QWebEngineUrlRequestJob::UrlNotFound);
+        return;
+    }
+
+    // The reply parents itself to the job and self-destructs once served.
+    new MsgPartWebEngineReply(job, part, m_nam);
+}
+
+MsgPartWebEngineReply::MsgPartWebEngineReply(QWebEngineUrlRequestJob *job, const QPersistentModelIndex &part,
+                                             MsgPartNetAccessManager *nam):
+    QObject(job), m_job(job), m_part(part), m_nam(nam), m_done(false)
+{
+    // Deliver whenever the data for this part arrives.
+    connect(m_part.model(), &QAbstractItemModel::dataChanged, this,
+            [this](const QModelIndex &topLeft, const QModelIndex &bottomRight) {
+                Q_UNUSED(bottomRight);
+                if (m_part.isValid() && topLeft.model() == m_part.model() && topLeft == m_part)
+                    trySend();
+            });
+
+    // We have to ask for contents before we check whether it's already fetched.
+    m_part.data(Imap::Mailbox::RolePartData);
+
+    // The part data might already be available or already unavailable.
+    QTimer::singleShot(0, this, [this]() { trySend(); });
+}
+
+void MsgPartWebEngineReply::trySend()
+{
+    if (m_done)
+        return;
+    if (!m_job) {
+        // The job was aborted and destroyed; nothing left to do.
+        m_done = true;
+        deleteLater();
+        return;
+    }
+
+    if (!m_part.isValid()) {
+        m_done = true;
+        m_job->fail(QWebEngineUrlRequestJob::UrlNotFound);
+        deleteLater();
+        return;
+    }
+
+    if (m_part.data(Mailbox::RoleIsUnavailable).toBool()) {
+        // Rather than a blank page, show a short notice (the common cause is
+        // being offline with the part not present in the local cache).
+        const bool offline = m_part.data(Mailbox::RoleIsNetworkOffline).toBool();
+        const QString msg = offline
+                ? QObject::tr("This message part is not available offline. Switch to online mode and reopen the message.")
+                : QObject::tr("This message part could not be downloaded.");
+        auto *device = new QBuffer(m_job);
+        device->setData(QStringLiteral("<div style=\"font-family:sans-serif;color:gray;padding:1ex\">%1</div>")
+                        .arg(msg.toHtmlEscaped()).toUtf8());
+        device->open(QIODevice::ReadOnly);
+        m_done = true;
+        m_job->reply(QByteArrayLiteral("text/html; charset=utf-8"), device);
+        deleteLater();
+        return;
+    }
+
+    if (!m_part.data(Mailbox::RoleIsFetched).toBool())
+        return; // keep waiting for dataChanged
+
+    QString mimeType = m_nam->translateToSupportedMimeType(m_part.data(Mailbox::RolePartMimeType).toString());
+    const QString charset = m_part.data(Mailbox::RolePartCharset).toString();
+    QByteArray contentType;
+    if (mimeType.startsWith(QLatin1String("text/")) && !charset.isEmpty())
+        contentType = QStringLiteral("%1; charset=%2").arg(mimeType, charset).toUtf8();
+    else
+        contentType = mimeType.toUtf8();
+
+    // Copy the bytes into a buffer owned by the job so it outlives this object.
+    QByteArray *bufferPtr = m_part.data(Mailbox::RolePartBufferPtr).value<QByteArray *>();
+    auto *device = new QBuffer(m_job);
+    if (bufferPtr)
+        device->setData(*bufferPtr);
+    device->open(QIODevice::ReadOnly);
+
+    m_done = true;
+    m_job->reply(contentType, device);
+    deleteLater();
+}
+
+ExternalContentInterceptor::ExternalContentInterceptor(MsgPartNetAccessManager *nam, QObject *parent):
+    QWebEngineUrlRequestInterceptor(parent), m_nam(nam)
+{
+}
+
+void ExternalContentInterceptor::interceptRequest(QWebEngineUrlRequestInfo &info)
+{
+    const QString scheme = info.requestUrl().scheme();
+
+    // Our own inline content and harmless local schemes are always allowed.
+    if (scheme == QLatin1String("cid") || scheme == QLatin1String("trojita-imap")
+        || scheme == QLatin1String("data") || scheme == QLatin1String("about")) {
+        return;
+    }
+
+    // Never block the top-level document navigation itself (setHtml/setUrl).
+    if (info.resourceType() == QWebEngineUrlRequestInfo::ResourceTypeMainFrame) {
+        return;
+    }
+
+    if (scheme == QLatin1String("http") || scheme == QLatin1String("https")) {
+        if (m_nam->areExternalsEnabled())
+            return;
+        info.block(true);
+        // Drive the existing "external elements were suppressed" banner.
+        m_nam->emitRequestingExternal(info.requestUrl());
+        return;
+    }
+
+    // Anything else is forbidden per policy.
+    info.block(true);
+}
+
+}
+}

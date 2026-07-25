@@ -40,7 +40,6 @@
 #include "Gui/SimplePartWidget.h"
 #include "Gui/Spinner.h"
 #include "Gui/TagListWidget.h"
-#include "Gui/UserAgentWebPage.h"
 #include "Gui/Window.h"
 #include "Imap/Model/MailboxTree.h"
 #include "Imap/Model/MsgListModel.h"
@@ -254,7 +253,10 @@ void MessageView::showMessageNow()
     auto viewer = factory->walk(messageModel->index(0,0, rootPartIndex), 0, loadingMode);
     viewer->setParent(this);
     m_msgLayout->addWidget(viewer);
-    m_msgLayout->setAlignment(viewer, Qt::AlignTop|Qt::AlignLeft);
+    // Let the body fill the available width (the WebEngine view is sized by the
+    // layout, not to a hand-computed fixed width), so tabbed and non-tabbed
+    // messages render at the same width and there is no spurious scrollbar.
+    m_msgLayout->setAlignment(viewer, Qt::AlignTop);
     viewer->show();
     // We want to propagate the QWheelEvent to upper layers
     viewer->installEventFilter(this);
@@ -443,7 +445,7 @@ QModelIndex MessageView::currentMessage() const
 
 void MessageView::onWebViewLoadStarted()
 {
-    QWebView *wv = qobject_cast<QWebView*>(sender());
+    EmbeddedWebView *wv = qobject_cast<EmbeddedWebView*>(sender());
     Q_ASSERT(wv);
 
     if (m_netWatcher && m_netWatcher->effectiveNetworkPolicy() != Imap::Mailbox::NETWORK_OFFLINE) {
@@ -454,7 +456,7 @@ void MessageView::onWebViewLoadStarted()
 
 void MessageView::onWebViewLoadFinished()
 {
-    QWebView *wv = qobject_cast<QWebView*>(sender());
+    EmbeddedWebView *wv = qobject_cast<EmbeddedWebView*>(sender());
     Q_ASSERT(wv);
     m_loadingItems.remove(wv);
     if (m_loadingItems.isEmpty())

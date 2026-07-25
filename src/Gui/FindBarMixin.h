@@ -23,8 +23,7 @@
 #define GUI_FINDBARMIXIN_H
 
 #include <QWidget>
-
-class QWebView;
+#include "Gui/WebViewType.h"
 
 namespace Gui {
 
@@ -37,7 +36,7 @@ public:
     FindBarMixin(QWidget *parent);
 
 protected:
-    void searchRequestedBy(QWebView *webView);
+    void searchRequestedBy(TrojitaWebView *webView);
 
     FindBar *m_findBar;
 };

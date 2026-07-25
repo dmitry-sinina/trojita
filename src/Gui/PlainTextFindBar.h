@@ -19,22 +19,49 @@
    You should have received a copy of the GNU General Public License
    along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
-#include "UserAgentWebPage.h"
-#include "Common/Application.h"
-#include "Imap/Model/Utils.h"
 
-namespace Gui
-{
+#ifndef GUI_PLAINTEXTFINDBAR_H
+#define GUI_PLAINTEXTFINDBAR_H
 
-UserAgentWebPage::UserAgentWebPage(QWidget *parent): QWebPage(parent)
+#include <QWidget>
+
+class QCheckBox;
+class QLineEdit;
+class QPlainTextEdit;
+
+namespace Gui {
+
+/** @short A small incremental find bar for a QPlainTextEdit
+
+Used by the message-source and message-headers windows, which display plain text
+and therefore cannot use the QWebEngine-based Gui::FindBar.
+*/
+class PlainTextFindBar : public QWidget
 {
+    Q_OBJECT
+public:
+    explicit PlainTextFindBar(QPlainTextEdit *edit, QWidget *parent = nullptr);
+
+public slots:
+    /** @short Show the bar and give it the keyboard focus (e.g. on Ctrl+F). */
+    void activate();
+
+protected:
+    void keyPressEvent(QKeyEvent *event) override;
+
+private slots:
+    void findNext();
+    void findPrevious();
+
+private:
+    void find(bool backward);
+    void notifyMatch(bool match);
+
+    QPlainTextEdit *m_edit;
+    QLineEdit *m_lineEdit;
+    QCheckBox *m_matchCase;
+};
+
 }
 
-QString UserAgentWebPage::userAgentForUrl(const QUrl &url) const
-{
-    Q_UNUSED(url);
-    return QStringLiteral("Trojita/%1; %2").arg(Common::Application::version, Imap::Mailbox::systemPlatformVersion());
-}
-
-
-}
+#endif

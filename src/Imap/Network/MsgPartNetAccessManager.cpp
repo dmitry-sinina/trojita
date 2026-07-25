@@ -55,6 +55,21 @@ void MsgPartNetAccessManager::setModelMessage(const QModelIndex &message_)
     message = message_;
 }
 
+QModelIndex MsgPartNetAccessManager::modelMessage() const
+{
+    return message;
+}
+
+bool MsgPartNetAccessManager::areExternalsEnabled() const
+{
+    return externalsEnabled;
+}
+
+void MsgPartNetAccessManager::emitRequestingExternal(const QUrl &url)
+{
+    emit requestingExternal(url);
+}
+
 /** @short Prepare a network request
 
 This function handles delegating access to the other body parts using various schemes (ie. the special trojita-imap:// one used

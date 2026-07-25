@@ -23,19 +23,32 @@
 #define EMBEDDEDWEBVIEW_H
 
 #include <QSettings>
-#include <QWebPluginFactory>
-#include <QWebView>
+#include <QWebEnginePage>
+#include <QWebEngineView>
+
+class QNetworkAccessManager;
+class QWebEngineProfile;
+
+namespace Imap
+{
+namespace Network
+{
+class MsgPartSchemeHandler;
+class ExternalContentInterceptor;
+}
+}
 
 namespace Gui
 {
 
 
-/** @short An embeddable QWebView with some safety checks and modified resizing
+/** @short An embeddable QWebEngineView with some safety checks and modified resizing
 
-  This class configures the QWebView in such a way that it will prevent certain
-  dangerous (or unexpected, in the context of a MUA) features from being invoked.
+  This class configures the underlying QWebEngineView in such a way that it will
+  prevent certain dangerous (or unexpected, in the context of a MUA) features
+  from being invoked.
 
-  Another function is to configure the QWebView in such a way that it resizes
+  Another function is to configure the view in such a way that it resizes
   itself to show all required contents.
 
   Note that you still have to provide a proper eventFilter in the parent widget
@@ -44,7 +57,7 @@ namespace Gui
   @see Gui::MessageView
 
   */
-class EmbeddedWebView: public QWebView
+class EmbeddedWebView: public QWebEngineView
 {
     Q_OBJECT
 public:
@@ -79,30 +92,39 @@ private:
     void setColorScheme(const ColorScheme colorScheme);
 private slots:
     void autoScroll();
-    void slotLinkClicked(const QUrl &url);
     void handlePageLoadFinished();
+    void handleContentsSizeChanged(const QSizeF &size);
 private:
     QWidget *m_scrollParent;
     int m_scrollParentPadding;
-    int m_resizeInProgress;
     QTimer *m_autoScrollTimer;
     QTimer *m_sizeContrainTimer;
     int m_autoScrollPixels;
     int m_staticWidth;
     QString m_customCss;
     QSettings *m_settings;
+    QWebEngineProfile *m_profile;
+    Imap::Network::MsgPartSchemeHandler *m_schemeHandler;
+    Imap::Network::ExternalContentInterceptor *m_interceptor;
+    // Height sizing state. Some messages report a content height that depends on
+    // the viewport height (even inversely), so chasing contentsSizeChanged loops
+    // forever. Instead we take the height once from a measurement at a small
+    // viewport (which yields the true content height) and lock it, re-measuring
+    // only on a genuine resize (constrainSize()).
+    bool m_heightLocked;
 protected:
     ColorScheme m_colorScheme;
 };
 
-class ErrorCheckingPage: public QWebPage
+/** @short A QWebEnginePage which delegates user-clicked links to the desktop
+    browser instead of navigating in place. */
+class ErrorCheckingPage: public QWebEnginePage
 {
     Q_OBJECT
 public:
-    explicit ErrorCheckingPage(QObject *parent);
-
-    virtual bool extension(Extension extension, const ExtensionOption *option, ExtensionReturn *output);
-    virtual bool supportsExtension(Extension extension) const;
+    ErrorCheckingPage(QWebEngineProfile *profile, QObject *parent);
+protected:
+    bool acceptNavigationRequest(const QUrl &url, NavigationType type, bool isMainFrame) override;
 };
 
 }

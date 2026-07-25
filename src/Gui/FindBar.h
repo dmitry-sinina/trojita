@@ -30,11 +30,11 @@
 
 #include <QPointer>
 #include <QWidget>
+#include "Gui/WebViewType.h"
 
 class QCheckBox;
 class QLineEdit;
 class QString;
-class QWebView;
 
 namespace Gui {
 
@@ -51,7 +51,7 @@ public:
     bool highlightAllState() const;
 
     void setVisible(bool visible) override;
-    void setAssociatedWebView(QWebView *webView);
+    void setAssociatedWebView(TrojitaWebView *webView);
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
@@ -76,7 +76,7 @@ private:
     QCheckBox *m_highlightAll;
 
     QString _lastStringSearched;
-    QPointer<QWebView> m_associatedWebView;
+    QPointer<TrojitaWebView> m_associatedWebView;
 };
 
 }
