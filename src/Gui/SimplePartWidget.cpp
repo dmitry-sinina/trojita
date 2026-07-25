@@ -27,6 +27,7 @@
 #include <QMenu>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QWheelEvent>
 
 #include "configure.cmake.h"
@@ -64,9 +65,16 @@ SimplePartWidget::SimplePartWidget(QWidget *parent, Imap::Network::MsgPartNetAcc
     }
 
     // QtWebEngine cannot return the rendered plain text synchronously, so keep a
-    // cached copy up to date for quoteMe() (used when replying).
+    // cached copy up to date for quoteMe() (used when replying). toPlainText()'s
+    // callback runs asynchronously and may fire after this widget is destroyed
+    // (e.g. the message was switched), so guard it with a QPointer to avoid a
+    // use-after-free when writing m_cachedText.
     connect(this, &EmbeddedWebView::loadFinished, this, [this](bool) {
-        page()->toPlainText([this](const QString &text) { m_cachedText = text; });
+        QPointer<SimplePartWidget> guard(this);
+        page()->toPlainText([guard](const QString &text) {
+            if (guard)
+                guard->m_cachedText = text;
+        });
     });
 
     QUrl url;

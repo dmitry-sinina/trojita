@@ -148,20 +148,26 @@ void MsgPartWebEngineReply::trySend()
     else
         contentType = mimeType.toUtf8();
 
-    // Copy the bytes into a buffer owned by the job so it outlives this object.
     QByteArray *bufferPtr = m_part.data(Mailbox::RolePartBufferPtr).value<QByteArray *>();
-    QByteArray data = bufferPtr ? *bufferPtr : QByteArray();
-
-    // Apply the message colour scheme to HTML mail. QtWebEngine has no
-    // user-stylesheet API, so we prepend a <style> block (the browser hoists it
-    // into an implicit <head>); the message's own CSS can still override it,
-    // except for the "forced" scheme which uses !important (see EmbeddedWebView).
-    if (!m_bodyStyle.isEmpty() && mimeType.compare(QLatin1String("text/html"), Qt::CaseInsensitive) == 0) {
-        data.prepend(QStringLiteral("<style type=\"text/css\">%1</style>\n").arg(m_bodyStyle).toUtf8());
-    }
-
     auto *device = new QBuffer(m_job);
-    device->setData(data);
+
+    const bool injectStyle = !m_bodyStyle.isEmpty()
+            && mimeType.compare(QLatin1String("text/html"), Qt::CaseInsensitive) == 0;
+    if (injectStyle) {
+        // Apply the message colour scheme to HTML mail. QtWebEngine has no
+        // user-stylesheet API, so we prepend a <style> block (the browser hoists
+        // it into an implicit <head>); the message's own CSS can still override
+        // it, except for the "forced" scheme which uses !important (see
+        // EmbeddedWebView). This is the only case that needs a private copy.
+        QByteArray data = QStringLiteral("<style type=\"text/css\">%1</style>\n").arg(m_bodyStyle).toUtf8();
+        if (bufferPtr)
+            data.append(*bufferPtr);
+        device->setData(data);
+    } else if (bufferPtr) {
+        // Stream the model's buffer directly without copying (the part outlives
+        // the read), the way MsgPartNetworkReply does for the WebKit backend.
+        device->setBuffer(bufferPtr);
+    }
     device->open(QIODevice::ReadOnly);
 
     m_done = true;
