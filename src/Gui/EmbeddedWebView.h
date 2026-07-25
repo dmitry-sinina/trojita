@@ -22,6 +22,7 @@
 #ifndef EMBEDDEDWEBVIEW_H
 #define EMBEDDEDWEBVIEW_H
 
+#include <QColor>
 #include <QSettings>
 #include <QWebEnginePage>
 #include <QWebEngineView>
@@ -114,6 +115,10 @@ private:
     bool m_heightLocked;
 protected:
     ColorScheme m_colorScheme;
+    // Effective background/foreground for the active colour scheme, resolved in
+    // addCustomStylesheet(). Used by SimplePartWidget for the plain-text markup.
+    QColor m_bgColor;
+    QColor m_fgColor;
 };
 
 /** @short A QWebEnginePage which delegates user-clicked links to the desktop

@@ -76,7 +76,10 @@ MessageSourceWidget::MessageSourceWidget(QWidget *parent, const QModelIndex &mes
 void MessageSourceWidget::slotCompleted()
 {
     m_loadingSpinner->stop();
-    m_widget->setPlainText(QString::fromUtf8(m_combiner->data()));
+    // The raw RFC822 source is arbitrary bytes, not necessarily valid UTF-8.
+    // Decode losslessly as Latin-1 (byte -> code point) so 8-bit / binary content
+    // is shown verbatim rather than being mangled into U+FFFD replacements.
+    m_widget->setPlainText(QString::fromLatin1(m_combiner->data()));
 }
 
 void MessageSourceWidget::slotError(const QString &message)

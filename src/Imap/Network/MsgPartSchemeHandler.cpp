@@ -39,6 +39,11 @@ MsgPartSchemeHandler::MsgPartSchemeHandler(MsgPartNetAccessManager *nam, QObject
 {
 }
 
+void MsgPartSchemeHandler::setBodyStyle(const QString &cssRules)
+{
+    m_bodyStyle = cssRules;
+}
+
 void MsgPartSchemeHandler::requestStarted(QWebEngineUrlRequestJob *job)
 {
     const QModelIndex message = m_nam->modelMessage();
@@ -75,12 +80,12 @@ void MsgPartSchemeHandler::requestStarted(QWebEngineUrlRequestJob *job)
     }
 
     // The reply parents itself to the job and self-destructs once served.
-    new MsgPartWebEngineReply(job, part, m_nam);
+    new MsgPartWebEngineReply(job, part, m_nam, m_bodyStyle);
 }
 
 MsgPartWebEngineReply::MsgPartWebEngineReply(QWebEngineUrlRequestJob *job, const QPersistentModelIndex &part,
-                                             MsgPartNetAccessManager *nam):
-    QObject(job), m_job(job), m_part(part), m_nam(nam), m_done(false)
+                                             MsgPartNetAccessManager *nam, const QString &bodyStyle):
+    QObject(job), m_job(job), m_part(part), m_nam(nam), m_bodyStyle(bodyStyle), m_done(false)
 {
     // Deliver whenever the data for this part arrives.
     connect(m_part.model(), &QAbstractItemModel::dataChanged, this,
@@ -145,9 +150,18 @@ void MsgPartWebEngineReply::trySend()
 
     // Copy the bytes into a buffer owned by the job so it outlives this object.
     QByteArray *bufferPtr = m_part.data(Mailbox::RolePartBufferPtr).value<QByteArray *>();
+    QByteArray data = bufferPtr ? *bufferPtr : QByteArray();
+
+    // Apply the message colour scheme to HTML mail. QtWebEngine has no
+    // user-stylesheet API, so we prepend a <style> block (the browser hoists it
+    // into an implicit <head>); the message's own CSS can still override it,
+    // except for the "forced" scheme which uses !important (see EmbeddedWebView).
+    if (!m_bodyStyle.isEmpty() && mimeType.compare(QLatin1String("text/html"), Qt::CaseInsensitive) == 0) {
+        data.prepend(QStringLiteral("<style type=\"text/css\">%1</style>\n").arg(m_bodyStyle).toUtf8());
+    }
+
     auto *device = new QBuffer(m_job);
-    if (bufferPtr)
-        device->setData(*bufferPtr);
+    device->setData(data);
     device->open(QIODevice::ReadOnly);
 
     m_done = true;
@@ -164,14 +178,15 @@ void ExternalContentInterceptor::interceptRequest(QWebEngineUrlRequestInfo &info
 {
     const QString scheme = info.requestUrl().scheme();
 
-    // Our own inline content and harmless local schemes are always allowed.
-    if (scheme == QLatin1String("cid") || scheme == QLatin1String("trojita-imap")
+    // Our own inline content and harmless local schemes are always allowed. This
+    // also covers the legitimate top-level document load (the message is loaded
+    // via trojita-imap:, and setHtml() uses an empty/about: base URL), so we do
+    // NOT need to (and must not) blanket-exempt main-frame navigations: doing so
+    // would let message content trigger a top-level navigation to http(s) (e.g.
+    // via <meta http-equiv="refresh"> or a redirect) and phone home even when
+    // external content is disabled.
+    if (scheme.isEmpty() || scheme == QLatin1String("cid") || scheme == QLatin1String("trojita-imap")
         || scheme == QLatin1String("data") || scheme == QLatin1String("about")) {
-        return;
-    }
-
-    // Never block the top-level document navigation itself (setHtml/setUrl).
-    if (info.resourceType() == QWebEngineUrlRequestInfo::ResourceTypeMainFrame) {
         return;
     }
 

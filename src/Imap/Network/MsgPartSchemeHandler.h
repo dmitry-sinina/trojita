@@ -55,10 +55,17 @@ public:
     explicit MsgPartSchemeHandler(MsgPartNetAccessManager *nam, QObject *parent = nullptr);
     void requestStarted(QWebEngineUrlRequestJob *job) override;
 
+    /** @short CSS rules injected as a leading <style> into served text/html parts.
+
+    QtWebEngine has no user-stylesheet API, so this is how the message colour
+    scheme is applied to HTML mail (see Gui::EmbeddedWebView). */
+    void setBodyStyle(const QString &cssRules);
+
 private:
     // The message being rendered is read live from the NAM, so a single
     // nam->setModelMessage() drives both the download path and rendering.
     MsgPartNetAccessManager *m_nam;
+    QString m_bodyStyle;
 
     MsgPartSchemeHandler(const MsgPartSchemeHandler &); // don't implement
     MsgPartSchemeHandler &operator=(const MsgPartSchemeHandler &); // don't implement
@@ -99,7 +106,7 @@ class MsgPartWebEngineReply : public QObject
     Q_OBJECT
 public:
     MsgPartWebEngineReply(QWebEngineUrlRequestJob *job, const QPersistentModelIndex &part,
-                          MsgPartNetAccessManager *nam);
+                          MsgPartNetAccessManager *nam, const QString &bodyStyle);
 
 private:
     void trySend();
@@ -107,6 +114,7 @@ private:
     QPointer<QWebEngineUrlRequestJob> m_job;
     QPersistentModelIndex m_part;
     MsgPartNetAccessManager *m_nam;
+    QString m_bodyStyle;
     bool m_done;
 };
 

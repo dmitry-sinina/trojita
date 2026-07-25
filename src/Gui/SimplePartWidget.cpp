@@ -132,9 +132,11 @@ void SimplePartWidget::slotMarkupPlainText()
 
     QPalette palette = QApplication::palette();
 
-    // and finally set the marked up page.
+    // Use the active colour scheme's resolved background/foreground (m_bgColor /
+    // m_fgColor, set by addCustomStylesheet) so the plain-text view honours the
+    // System / Adjusted / Black-on-white choice; keep the palette's link colours.
     setHtml(UiUtils::htmlizedTextPart(m_partIndex, QFontDatabase::systemFont(QFontDatabase::FixedFont),
-                                      palette.base().color(), palette.text().color(),
+                                      m_bgColor, m_fgColor,
                                       palette.link().color(), palette.linkVisited().color()));
 }
 

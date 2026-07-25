@@ -81,9 +81,24 @@ MessageHeadersWidget::MessageHeadersWidget(QWidget *parent, const QModelIndex &m
 
 void MessageHeadersWidget::updateText()
 {
-    if (!m_headerPart.isValid() || !m_headerPart.data(Imap::Mailbox::RoleIsFetched).toBool())
+    if (!m_headerPart.isValid()) {
+        m_widget->setPlainText(tr("Message headers are not available."));
         return;
-    m_widget->setPlainText(QString::fromUtf8(m_headerPart.data(Imap::Mailbox::RolePartData).toByteArray()));
+    }
+    if (m_headerPart.data(Imap::Mailbox::RoleIsUnavailable).toBool()) {
+        m_widget->setPlainText(m_headerPart.data(Imap::Mailbox::RoleIsNetworkOffline).toBool()
+                                   ? tr("Message headers are not available offline.")
+                                   : tr("Message headers could not be downloaded."));
+        return;
+    }
+    if (!m_headerPart.data(Imap::Mailbox::RoleIsFetched).toBool()) {
+        // Give the user feedback instead of a blank window while the fetch runs.
+        m_widget->setPlainText(tr("Loading..."));
+        return;
+    }
+    // Raw header bytes are not guaranteed to be UTF-8; decode losslessly as
+    // Latin-1 (byte -> code point) so non-UTF-8 octets are shown verbatim.
+    m_widget->setPlainText(QString::fromLatin1(m_headerPart.data(Imap::Mailbox::RolePartData).toByteArray()));
 }
 
 }

@@ -97,6 +97,10 @@ EmbeddedWebView::EmbeddedWebView(QWidget *parent, QNetworkAccessManager *network
             m_interceptor = new Imap::Network::ExternalContentInterceptor(nam, m_profile);
             m_profile->setUrlRequestInterceptor(m_interceptor);
         }
+    } else {
+        // Reusing the shared profile: grab its scheme handler so this view can
+        // still push its colour-scheme <style> into served HTML.
+        m_schemeHandler = m_profile->findChild<Imap::Network::MsgPartSchemeHandler *>(QString(), Qt::FindDirectChildrenOnly);
     }
 
     // Ownership/destruction order matters: the page must be destroyed before the
@@ -238,20 +242,64 @@ void EmbeddedWebView::showEvent(QShowEvent *se)
 
 void EmbeddedWebView::addCustomStylesheet(const QString &css)
 {
-    // QtWebEngine has no user-stylesheet API and JavaScript is disabled, so we
-    // cannot recolour arbitrary message HTML the way the WebKit backend does.
-    //
-    // HTML mail is almost always authored assuming a white page (dark text, no
-    // explicit background). If we used the application's palette here, a dark
-    // theme would give a dark page and the mail's dark text would be invisible.
-    // So we render the message on white regardless of the app theme, which is how
-    // most mail clients present HTML mail and keeps it readable. (The plain-text
-    // path builds its own HTML with palette-derived colours, so it still adapts to
-    // the theme.) Proper theme-aware recolouring is tracked as follow-up work.
     m_customCss = css;
 
+    // Resolve the effective background/foreground for the active colour scheme.
+    // QtWebEngine has no user-stylesheet API, so these end up applied by
+    // prepending a <style> to served HTML (via the scheme handler) and by the
+    // plain-text markup path reading m_bgColor/m_fgColor.
+    QColor bg = palette().color(QPalette::Active, QPalette::Base);
+    QColor fg = palette().color(QPalette::Active, QPalette::Text);
+    bool forced = false;
+
+    switch (m_colorScheme) {
+    case ColorScheme::BlackOnWhite:
+        bg = Qt::white;
+        fg = Qt::black;
+        forced = true; // use !important so the message cannot override it
+        break;
+    case ColorScheme::AdjustedSystem: {
+        // Nudge a light foreground down towards mid-grey on a dark background so
+        // that mail specifying only one of the two colours stays legible.
+        const int v = bg.value();
+        if (v < 96 && fg.value() > 128 + v / 2) {
+            int h, s, vv, a;
+            fg.getHsv(&h, &s, &vv, &a);
+            fg.setHsv(h, s, 128 + v / 2, a);
+        }
+        break;
+    }
+    case ColorScheme::System:
+        break;
+    }
+
+    m_bgColor = bg;
+    m_fgColor = fg;
+
+    // Link colours: on a dark background the browser's default blue links are hard
+    // to read, so derive them from the palette for the theme-following schemes.
+    // For the forced black-on-white scheme use standard link colours on white.
+    QColor link, linkVisited;
+    if (m_colorScheme == ColorScheme::BlackOnWhite) {
+        link = QColor(0x00, 0x00, 0xee);
+        linkVisited = QColor(0x55, 0x1a, 0x8b);
+    } else {
+        link = palette().color(QPalette::Active, QPalette::Link);
+        linkVisited = palette().color(QPalette::Active, QPalette::LinkVisited);
+    }
+
+    if (m_schemeHandler) {
+        const QString imp = forced ? QStringLiteral(" !important") : QString();
+        QString rules = QStringLiteral("body { background-color: %1%3; color: %2%3; }\n")
+                            .arg(bg.name(), fg.name(), imp);
+        rules += QStringLiteral("a:link { color: %1%3; }\na:visited { color: %2%3; }\n")
+                     .arg(link.name(), linkVisited.name(), imp);
+        rules += m_customCss;
+        m_schemeHandler->setBodyStyle(rules);
+    }
+
     if (page())
-        page()->setBackgroundColor(Qt::white);
+        page()->setBackgroundColor(bg);
 }
 
 ErrorCheckingPage::ErrorCheckingPage(QWebEngineProfile *profile, QObject *parent):
@@ -432,6 +480,13 @@ void EmbeddedWebView::changeColorScheme(const ColorScheme colorScheme)
     if (m_settings)
         m_settings->setValue(Common::SettingsNames::msgViewColorScheme, QVariant::fromValue(colorScheme).toInt());
     setColorScheme(colorScheme);
+    // Re-render so the new scheme takes effect live. Only reload views backed by a
+    // real URL (HTML parts served via the scheme handler, which now injects the
+    // updated <style>). The plain-text path renders via setHtml() and thus has an
+    // empty URL -- reloading it would blank the view -- so it picks up the new
+    // colours the next time the message is opened.
+    if (!url().isEmpty())
+        reload();
 }
 
 }
