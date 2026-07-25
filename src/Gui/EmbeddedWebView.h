@@ -97,7 +97,6 @@ private slots:
     void handleContentsSizeChanged(const QSizeF &size);
 private:
     QWidget *m_scrollParent;
-    int m_scrollParentPadding;
     QTimer *m_autoScrollTimer;
     QTimer *m_sizeContrainTimer;
     int m_autoScrollPixels;

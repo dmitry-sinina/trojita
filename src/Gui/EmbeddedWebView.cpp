@@ -51,7 +51,6 @@ namespace Gui
 EmbeddedWebView::EmbeddedWebView(QWidget *parent, QNetworkAccessManager *networkManager, QSettings *profileSettings)
     : QWebEngineView(parent)
     , m_scrollParent(nullptr)
-    , m_scrollParentPadding(0)
     , m_autoScrollPixels(0)
     , m_staticWidth(0)
     , m_settings(profileSettings)
@@ -394,34 +393,22 @@ void EmbeddedWebView::findScrollParent()
 {
     if (m_scrollParent)
         m_scrollParent->removeEventFilter(this);
-    m_scrollParent = 0;
-    const int frameWidth = 2*style()->pixelMetric(QStyle::PM_DefaultFrameWidth);
-    m_scrollParentPadding = frameWidth;
+    m_scrollParent = nullptr;
+    // Walk up to the QAbstractScrollArea that scrolls our MessageView. The width
+    // is layout-driven (see constrainSize), so we only need the scroll area here
+    // to bound over-long messages (handleContentsSizeChanged) and to react to its
+    // resize events.
     QWidget *runner = this;
-    QMargins margins;
     while (runner) {
-        margins = runner->contentsMargins();
-        m_scrollParentPadding += margins.left() + margins.right() + frameWidth;
-        if (runner->layout()) {
-            runner->layout()->contentsMargins();
-            m_scrollParentPadding += margins.left() + margins.right();
-        }
         QWidget *p = runner->parentWidget();
         if (p && qobject_cast<MessageView*>(runner) && // is this a MessageView?
             p->objectName() == QLatin1String("qt_scrollarea_viewport") && // in a viewport?
             qobject_cast<QAbstractScrollArea*>(p->parentWidget())) { // that is used?
-            margins = p->contentsMargins();
-            m_scrollParentPadding += margins.left() + margins.right() + frameWidth;
-            if (p->layout()) {
-                margins = p->layout()->contentsMargins();
-                m_scrollParentPadding += margins.left() + margins.right();
-            }
             m_scrollParent = p->parentWidget();
             break; // then we have our actual message view
         }
         runner = p;
     }
-    m_scrollParentPadding += style()->pixelMetric(QStyle::PM_ScrollBarExtent, 0, m_scrollParent);
     if (m_scrollParent)
         m_scrollParent->installEventFilter(this);
 }
