@@ -68,8 +68,11 @@ MessageHeadersWidget::MessageHeadersWidget(QWidget *parent, const QModelIndex &m
                         updateText();
                 });
         m_headerPart.data(Imap::Mailbox::RolePartData); // trigger the fetch
-        updateText(); // in case the data is already available
     }
+    // Always update once, even when the HEADER part could not be resolved, so the
+    // window shows an explicit "not available" message (updateText() handles the
+    // invalid case) instead of staying blank.
+    updateText();
 
     auto findBar = new PlainTextFindBar(m_widget, this);
     auto find = new QAction(UiUtils::loadIcon(QStringLiteral("edit-find")), tr("Search..."), this);

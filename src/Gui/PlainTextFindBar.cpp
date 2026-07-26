@@ -59,7 +59,9 @@ PlainTextFindBar::PlainTextFindBar(QPlainTextEdit *edit, QWidget *parent)
     m_lineEdit->setMaximumWidth(250);
     setFocusProxy(m_lineEdit);
     connect(m_lineEdit, &QLineEdit::textChanged, this, &PlainTextFindBar::findNext);
-    connect(m_lineEdit, &QLineEdit::returnPressed, this, &PlainTextFindBar::findNext);
+    // Return/Shift+Return/Escape are handled in eventFilter() (see the header):
+    // the line edit keeps the focus, so keyPressEvent() on the bar never fires.
+    m_lineEdit->installEventFilter(this);
     layout->addWidget(m_lineEdit);
 
     auto next = new QPushButton(UiUtils::loadIcon(QStringLiteral("go-down")), tr("&Next"), this);
@@ -90,20 +92,35 @@ void PlainTextFindBar::activate()
     m_lineEdit->selectAll();
 }
 
-void PlainTextFindBar::keyPressEvent(QKeyEvent *event)
+bool PlainTextFindBar::handleNavigationKey(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Escape) {
         hide();
-        return;
+        return true;
     }
     if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
         if (event->modifiers() & Qt::ShiftModifier)
             findPrevious();
         else
             findNext();
-        return;
+        return true;
     }
-    QWidget::keyPressEvent(event);
+    return false;
+}
+
+void PlainTextFindBar::keyPressEvent(QKeyEvent *event)
+{
+    if (!handleNavigationKey(event))
+        QWidget::keyPressEvent(event);
+}
+
+bool PlainTextFindBar::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_lineEdit && event->type() == QEvent::KeyPress
+            && handleNavigationKey(static_cast<QKeyEvent *>(event))) {
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void PlainTextFindBar::findNext()

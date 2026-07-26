@@ -48,6 +48,14 @@ public slots:
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
+    // The line edit holds the keyboard focus while the bar is active, so our own
+    // keyPressEvent() never sees Return/Shift+Return/Escape; we filter them off the
+    // line edit instead.
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private:
+    /** @short Handle the find-bar navigation keys; returns true if consumed. */
+    bool handleNavigationKey(QKeyEvent *event);
 
 private slots:
     void findNext();
