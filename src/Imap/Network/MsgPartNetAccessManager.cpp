@@ -62,7 +62,7 @@ QModelIndex MsgPartNetAccessManager::modelMessage() const
 
 bool MsgPartNetAccessManager::areExternalsEnabled() const
 {
-    return externalsEnabled;
+    return externalsEnabled.load();
 }
 
 void MsgPartNetAccessManager::emitRequestingExternal(const QUrl &url)
@@ -125,7 +125,7 @@ QNetworkReply *MsgPartNetAccessManager::createRequest(Operation op, const QNetwo
     } else {
         // Regular access -- we've got to check policy here
         if (req.url().scheme() == QLatin1String("http") || req.url().scheme() == QLatin1String("https")) {
-            if (externalsEnabled) {
+            if (externalsEnabled.load()) {
                 return QNetworkAccessManager::createRequest(op, req, outgoingData);
             } else {
                 emit requestingExternal(req.url());

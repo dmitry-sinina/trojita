@@ -24,6 +24,7 @@
 
 #include <QPersistentModelIndex>
 #include <QPointer>
+#include <QString>
 #include <QWebEngineUrlRequestInterceptor>
 #include <QWebEngineUrlSchemeHandler>
 
@@ -67,8 +68,8 @@ private:
     MsgPartNetAccessManager *m_nam;
     QString m_bodyStyle;
 
-    MsgPartSchemeHandler(const MsgPartSchemeHandler &); // don't implement
-    MsgPartSchemeHandler &operator=(const MsgPartSchemeHandler &); // don't implement
+    MsgPartSchemeHandler(const MsgPartSchemeHandler &) = delete;
+    MsgPartSchemeHandler &operator=(const MsgPartSchemeHandler &) = delete;
 };
 
 /** @short Default-deny gate for external (http/https) content, the QtWebEngine
@@ -90,8 +91,8 @@ public:
 private:
     MsgPartNetAccessManager *m_nam;
 
-    ExternalContentInterceptor(const ExternalContentInterceptor &); // don't implement
-    ExternalContentInterceptor &operator=(const ExternalContentInterceptor &); // don't implement
+    ExternalContentInterceptor(const ExternalContentInterceptor &) = delete;
+    ExternalContentInterceptor &operator=(const ExternalContentInterceptor &) = delete;
 };
 
 /** @short A single, possibly-asynchronous reply for one QWebEngineUrlRequestJob
