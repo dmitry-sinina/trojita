@@ -120,8 +120,10 @@ SimplePartWidget::SimplePartWidget(QWidget *parent, Imap::Network::MsgPartNetAcc
 
     setContextMenuPolicy(Qt::CustomContextMenu);
 
-    // It is actually OK to construct this widget without any connection to a messageView -- this is often used when
-    // displaying message source or message headers. Let's silence the QObject::connect warning.
+    // Historically this widget was also used for showing the message source and the raw headers, and those two
+    // callers passed no messageView. They are plain QPlainTextEdit-based widgets these days, so in practice a
+    // messageView is always available. The null checks are kept defensively; note that the search and download
+    // code paths below dereference m_messageView unconditionally.
     if (m_messageView) {
         connect(this, &QWidget::customContextMenuRequested, m_messageView, &MessageView::partContextMenuRequested);
         // The targets expect the sender() of the signal to be a SimplePartWidget, not a QWebEnginePage,

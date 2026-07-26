@@ -29,7 +29,7 @@ namespace Gui {
 
 class FindBar;
 
-/** @short Common infrastructure for adding a FindBar to some widget which uses one/many QWebView instances */
+/** @short Common infrastructure for adding a FindBar to some widget which uses one/many TrojitaWebView instances */
 class FindBarMixin
 {
 public:
