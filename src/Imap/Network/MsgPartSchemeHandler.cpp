@@ -167,6 +167,18 @@ void MsgPartWebEngineReply::trySend()
         contentType = mimeType.toUtf8();
 
     QByteArray *bufferPtr = m_part.data(Mailbox::RolePartBufferPtr).value<QByteArray *>();
+    if (!bufferPtr) {
+        // A fetched part must expose its backing buffer (TreeItemPart::dataPtr()
+        // always returns &m_data, and MsgPartNetworkReply asserts the same). If it
+        // is somehow missing, fail the request clearly rather than serving an empty
+        // (or, for HTML, a <style>-only) body.
+        qDebug() << "MsgPartSchemeHandler: fetched part has no data buffer" << m_part.data(Mailbox::RolePartPathToPart);
+        m_done = true;
+        m_job->fail(QWebEngineUrlRequestJob::RequestFailed);
+        deleteLater();
+        return;
+    }
+
     auto *device = new QBuffer(m_job);
 
     const bool injectStyle = !m_bodyStyle.isEmpty()
@@ -178,10 +190,9 @@ void MsgPartWebEngineReply::trySend()
         // it, except for the "forced" scheme which uses !important (see
         // EmbeddedWebView). This is the only case that needs a private copy.
         QByteArray data = QStringLiteral("<style type=\"text/css\">%1</style>\n").arg(m_bodyStyle).toUtf8();
-        if (bufferPtr)
-            data.append(*bufferPtr);
+        data.append(*bufferPtr);
         device->setData(data);
-    } else if (bufferPtr) {
+    } else {
         // Stream the model's buffer directly without copying (the part outlives
         // the read), the way MsgPartNetworkReply does for the WebKit backend.
         device->setBuffer(bufferPtr);
