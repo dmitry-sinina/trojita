@@ -447,10 +447,11 @@ QWidget *EmbeddedWebView::scrollParent() const
 void EmbeddedWebView::setStaticWidth(int staticWidth)
 {
     m_staticWidth = staticWidth;
-    // Large plain-text parts are rendered at a fixed column width with word
-    // wrapping disabled (see SimplePartWidget): pin the view to that width instead
-    // of letting it stretch to the layout, so huge text is not reflowed on every
-    // resize and the enclosing scroll area scrolls horizontally instead. The
+    // Large plain-text parts are rendered in a fixed monospace column (see
+    // SimplePartWidget): pin the view to that width instead of letting it stretch
+    // to the layout, so huge text is laid out to a stable width rather than
+    // reflowed to the window on every resize, and the enclosing scroll area
+    // scrolls horizontally instead. The
     // normal (dynamic) case keeps the Expanding, layout-driven width that avoids
     // the horizontal-scrollbar oscillation. Static-width views are also exempted
     // from the resize-driven constrainSize() in eventFilter(), so pinning the

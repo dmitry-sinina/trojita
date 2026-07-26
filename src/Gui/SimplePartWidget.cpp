@@ -86,9 +86,16 @@ SimplePartWidget::SimplePartWidget(QWidget *parent, Imap::Network::MsgPartNetAcc
         if (partIndex.data(Imap::Mailbox::RolePartOctets).toULongLong() < 100 * 1024) {
             connect(this, &EmbeddedWebView::loadFinished, this, &SimplePartWidget::slotMarkupPlainText);
         } else {
+            // Very large plain-text parts are loaded as a raw text/plain resource
+            // (rather than converted to HTML) to avoid the cost of formatting, and
+            // pinned to a fixed monospace column. Unlike WebKit, QtWebEngine exposes
+            // no user-stylesheet hook and renders text/plain in its own document, so
+            // we cannot restyle it. The old pre{...} rule was injected only into
+            // text/html parts via the profile-shared scheme handler, so it never
+            // reached this part and merely leaked into unrelated HTML parts of the
+            // same message -- hence it is intentionally not applied here.
             QFont font(QFontDatabase::systemFont(QFontDatabase::FixedFont));
             setStaticWidth(QFontMetrics(font).maxWidth()*90);
-            addCustomStylesheet(QStringLiteral("pre{word-wrap:normal !important;white-space:pre !important;}"));
             page()->settings()->setFontFamily(QWebEngineSettings::StandardFont, font.family());
         }
     }
