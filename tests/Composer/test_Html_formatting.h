@@ -27,8 +27,6 @@
 #include "configure.cmake.h"
 #include "UiUtils/PlainTextFormatter.h"
 
-class QWebView;
-
 /** @short Tests for HTML prettification of plaintext content */
 class HtmlFormattingTest : public QObject
 {
@@ -41,10 +39,6 @@ private slots:
 
     void testPlainTextFormattingViaHtml();
     void testPlainTextFormattingViaHtml_data();
-    void testPlainTextFormattingViaPaste();
-    void testPlainTextFormattingViaPaste_data();
-    void testPlainTextFormattingViaPasteDelSp();
-    void testPlainTextFormattingViaPasteDelSp_data();
 
     void testLinkRecognition();
     void testLinkRecognition_data();
@@ -54,28 +48,6 @@ private slots:
 
     void testSignatures();
     void testSignatures_data();
-};
-
-class WebRenderingTester: public QObject
-{
-    Q_OBJECT
-public:
-
-    typedef enum {
-        RenderDefaultCollapsing,
-        RenderExpandEverythingCollapsed
-    } CollapsingFlags;
-
-    WebRenderingTester();
-    ~WebRenderingTester() override;
-    QString asPlainText(const QString &input, const UiUtils::FlowedFormat format,
-                        const CollapsingFlags collapsing=RenderDefaultCollapsing);
-public slots:
-    void doDelayedLoad();
-private:
-    QWebView *m_web;
-    QEventLoop *m_loop;
-    QString sourceData;
 };
 
 #endif

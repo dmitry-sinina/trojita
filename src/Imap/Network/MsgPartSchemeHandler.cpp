@@ -143,8 +143,8 @@ void MsgPartWebEngineReply::trySend()
         // being offline with the part not present in the local cache).
         const bool offline = m_part.data(Mailbox::RoleIsNetworkOffline).toBool();
         const QString msg = offline
-                ? QObject::tr("This message part is not available offline. Switch to online mode and reopen the message.")
-                : QObject::tr("This message part could not be downloaded.");
+                ? tr("This message part is not available offline. Switch to online mode and reopen the message.")
+                : tr("This message part could not be downloaded.");
         auto *device = new QBuffer(m_job);
         device->setData(QStringLiteral("<div style=\"font-family:sans-serif;color:gray;padding:1ex\">%1</div>")
                         .arg(msg.toHtmlEscaped()).toUtf8());
