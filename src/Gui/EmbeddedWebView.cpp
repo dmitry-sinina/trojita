@@ -40,6 +40,8 @@
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineSettings>
+#include "Common/Application.h"
+#include "Imap/Model/Utils.h"
 #include "Imap/Network/MsgPartNetAccessManager.h"
 #include "Imap/Network/MsgPartSchemeHandler.h"
 
@@ -82,6 +84,11 @@ EmbeddedWebView::EmbeddedWebView(QWidget *parent, QNetworkAccessManager *network
         m_profile->setObjectName(profileName);
         m_profile->setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
         m_profile->setHttpCacheType(QWebEngineProfile::NoCache);
+        // Preserve the Trojita-specific User-Agent the WebKit backend used (via
+        // UserAgentWebPage) instead of leaking Chromium's default UA when the user
+        // enables remote content.
+        m_profile->setHttpUserAgent(QStringLiteral("Trojita/%1; %2")
+                                        .arg(Common::Application::version, Imap::Mailbox::systemPlatformVersion()));
         // Email needs no cookies at all; block every cookie so nothing is ever
         // stored or sent, not even in memory for the current session.
         m_profile->cookieStore()->setCookieFilter([](const QWebEngineCookieStore::FilterRequest &) {
@@ -309,10 +316,11 @@ ErrorCheckingPage::ErrorCheckingPage(QWebEngineProfile *profile, QObject *parent
 bool ErrorCheckingPage::acceptNavigationRequest(const QUrl &url, NavigationType type, bool isMainFrame)
 {
     Q_UNUSED(isMainFrame);
+    const QString scheme = url.scheme().toLower();
+
     if (type == QWebEnginePage::NavigationTypeLinkClicked) {
-        // Only allow external http:// and https:// links for safety reasons; open
-        // them in the desktop browser rather than navigating this view.
-        const QString scheme = url.scheme().toLower();
+        // A user-initiated link click: open external links in the desktop browser,
+        // never navigate this embedded view.
         if (scheme == QLatin1String("http") || scheme == QLatin1String("https")) {
             QDesktopServices::openUrl(url);
         } else if (scheme == QLatin1String("mailto")) {
@@ -325,8 +333,16 @@ bool ErrorCheckingPage::acceptNavigationRequest(const QUrl &url, NavigationType 
         }
         return false; // never navigate within the embedded view
     }
-    // Allow the programmatic setHtml()/setUrl() document loads.
-    return true;
+
+    // Any other navigation is not a user click (the initial document load, a
+    // <meta http-equiv="refresh">, a server/script redirect, a form submit...).
+    // Only allow our own document schemes -- the message itself and its inline
+    // parts. Everything else, in particular http(s), is refused so a message
+    // cannot navigate the view to an external page on its own (which would
+    // otherwise slip through when the user has enabled remote content).
+    return scheme.isEmpty() || scheme == QLatin1String("trojita-imap")
+            || scheme == QLatin1String("cid") || scheme == QLatin1String("data")
+            || scheme == QLatin1String("about");
 }
 
 
