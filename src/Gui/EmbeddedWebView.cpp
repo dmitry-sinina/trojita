@@ -60,6 +60,9 @@ EmbeddedWebView::EmbeddedWebView(QWidget *parent, QNetworkAccessManager *network
     , m_schemeHandler(nullptr)
     , m_interceptor(nullptr)
     , m_heightLocked(false)
+    // addCustomStylesheet() (called below, before loadColorScheme()) reads
+    // m_colorScheme, so it must have a defined value from the outset.
+    , m_colorScheme(ColorScheme::System)
 {
     // set to expanding, ie. "freely" - this is important so the widget will attempt to shrink below the sizehint!
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);

@@ -159,9 +159,21 @@ void SimplePartWidget::slotFileNameRequested(QString *fileName)
 QString SimplePartWidget::quoteMe() const
 {
     const QString selection = page()->selectedText();
-    if (selection.isEmpty())
-        return m_cachedText;
-    return selection;
+    if (!selection.isEmpty())
+        return selection;
+
+    // m_cachedText is populated asynchronously by page()->toPlainText() once the
+    // view has loaded. Replying/forwarding right after opening a message can beat
+    // that callback, which would otherwise lose the quoted body. For text/plain
+    // parts we can fall back to the model's already-decoded Unicode text, which is
+    // exactly what would be quoted anyway.
+    if (m_cachedText.isEmpty() && m_partIndex.isValid()
+            && m_partIndex.data(Imap::Mailbox::RolePartMimeType).toString() == QLatin1String("text/plain")
+            && m_partIndex.data(Imap::Mailbox::RoleIsFetched).toBool()) {
+        return m_partIndex.data(Imap::Mailbox::RolePartUnicodeText).toString();
+    }
+
+    return m_cachedText;
 }
 
 void SimplePartWidget::reloadContents()
