@@ -25,10 +25,23 @@
 #include <QtTest>
 #include <QTextDocument>
 
+#ifdef TROJITA_HAVE_WEBENGINE
+#include <QEventLoop>
+#include <QTimer>
+#include <QWebEnginePage>
+#include <QWebEngineView>
+#endif
+
 #include "Composer/Recipients.h"
 #include "Composer/ReplaceSignature.h"
 #include "Composer/SenderIdentitiesModel.h"
 #include "Composer/SubjectMangling.h"
+
+#if defined(__has_feature)
+#  if  __has_feature(address_sanitizer)
+#    define SKIP_WEBENGINE_TESTS
+#  endif
+#endif
 
 
 Q_DECLARE_METATYPE(QList<QUrl>)
@@ -223,6 +236,487 @@ void HtmlFormattingTest::testPlainTextFormattingViaHtml_data()
                               "<span class=\"markup\">_</span></u><span class=\"markup\">*</span></b> "
                               "<i><span class=\"markup\">/</span><b><span class=\"markup\">*</span>boo"
                               "<span class=\"markup\">*</span></b><span class=\"markup\">/</span></i>");
+}
+
+
+WebRenderingTester::WebRenderingTester()
+{
+#ifdef TROJITA_HAVE_WEBENGINE
+    m_web = new QWebEngineView();
+    // QtWebEngine lays the document out even when the view is never shown, but only if the viewport has a
+    // sane size -- a zero-sized one would collapse everything and break the "display: none" checks below.
+    m_web->resize(1024, 768);
+#else
+    m_web = nullptr;
+#endif
+}
+
+WebRenderingTester::~WebRenderingTester()
+{
+    delete m_web;
+}
+
+QString WebRenderingTester::asPlainText(const QString &input, const UiUtils::FlowedFormat format,
+                                        const CollapsingFlags collapsing)
+{
+#ifdef TROJITA_HAVE_WEBENGINE
+
+    // FIXME: this duplicates the stylesheet from UiUtils::htmlizedTextPart. That one needs a QModelIndex and a
+    // palette, so it cannot be reused as-is; keep the two in sync when changing the quote collapsing markup.
+    static const QString stylesheet = QStringLiteral(
+        "pre{word-wrap: break-word; white-space: pre-wrap;}"
+        ".quotemarks{color:transparent;font-size:0px;}"
+        "blockquote{font-size:90%; margin: 4pt 0 4pt 0; padding: 0 0 0 1em; border-left: 2px solid blue;}"
+        "blockquote blockquote blockquote {font-size: 100%}"
+        ".signature{opacity: 0.6;}"
+        "input {display: none}"
+        "input ~ span.full {display: block}"
+        "input ~ span.short {display: none}"
+        "input:checked ~ span.full {display: none}"
+        "input:checked ~ span.short {display: block}"
+        "label {border: 1px solid #333333; border-radius: 5px; padding: 0px 4px 0px 4px; margin-left: 8px; white-space: nowrap}"
+        "span.full > blockquote > label:before {content: \"▴\"}"
+        "span.short > blockquote > label:after {content: \" ▾\"}"
+        "span.shortquote > blockquote > label {display: none}"
+    );
+    static const QString htmlHeader(QStringLiteral("<html><head><style type=\"text/css\"><!--") + stylesheet + QLatin1String("--></style></head><body><pre>"));
+    static const QString htmlFooter(QStringLiteral("\n</pre></body></html>"));
+
+    QString sourceData = htmlHeader + UiUtils::plainTextToHtml(input, format) + htmlFooter;
+    if (collapsing == RenderExpandEverythingCollapsed)
+        sourceData = sourceData.replace(QStringLiteral(" checked=\"checked\""), QString());
+
+    {
+        QEventLoop loop;
+        bool ok = false;
+        QMetaObject::Connection c = connect(m_web, &QWebEngineView::loadFinished, &loop,
+                                            [&loop, &ok](bool success) { ok = success; loop.quit(); });
+        QTimer::singleShot(30000, &loop, &QEventLoop::quit);
+        m_web->setHtml(sourceData);
+        loop.exec();
+        disconnect(c);
+        if (!ok)
+            return QString();
+    }
+
+    // QtWebEngine has no synchronous counterpart of QWebPage::selectedText(), and triggering the SelectAll
+    // action only produces a selection once the view has actually been realized on screen, which does not
+    // happen in a headless test run. Select the document through the DOM instead and ask the renderer for the
+    // resulting string -- that is the very same code path a real Ctrl+A, Ctrl+C goes through, so it honors
+    // "display: none" on the collapsed quotes and skips the generated ::before / ::after content.
+    static const QString selectAllAndCopy = QStringLiteral(
+        "(function() {"
+        "    var range = document.createRange();"
+        "    range.selectNodeContents(document.body);"
+        "    var selection = window.getSelection();"
+        "    selection.removeAllRanges();"
+        "    selection.addRange(range);"
+        "    return selection.toString();"
+        "})()");
+
+    QEventLoop loop;
+    QString result;
+    m_web->page()->runJavaScript(selectAllAndCopy, [&loop, &result](const QVariant &value) {
+        result = value.toString();
+        loop.quit();
+    });
+    QTimer::singleShot(30000, &loop, &QEventLoop::quit);
+    loop.exec();
+    return result;
+#else
+    Q_UNUSED(input);
+    Q_UNUSED(format);
+    Q_UNUSED(collapsing);
+    return QString();
+#endif
+}
+
+// ...because QCOMPARE uses a fixed buffer for 1024 bytes for the debug printing...
+#define LONG_STR_QCOMPARE(WHAT, EXPECTED) \
+{ \
+    if (EXPECTED.size() < 350) { \
+        QCOMPARE(WHAT, EXPECTED); \
+    } else { \
+        QString actual = WHAT; \
+        if (actual != EXPECTED) {\
+            qDebug() << actual; \
+            qDebug() << EXPECTED; \
+            qDebug() << #WHAT; \
+        }; \
+        QVERIFY(actual == EXPECTED); \
+    } \
+}
+
+/** @short Check the plaintext which one gets by selecting the rendered message and copying it out */
+void HtmlFormattingTest::testPlainTextFormattingViaPaste()
+{
+    QFETCH(QString, source);
+    QFETCH(QString, formattedFlowed);
+    QFETCH(QString, formattedPlain);
+    QFETCH(QString, expandedFlowed);
+
+    // Allow specifying "the same" by just passing null QStrings along
+    if (formattedPlain.isEmpty())
+        formattedPlain = formattedFlowed;
+    if (expandedFlowed.isEmpty())
+        expandedFlowed = formattedFlowed;
+
+#ifdef TROJITA_HAVE_WEBENGINE
+#ifdef SKIP_WEBENGINE_TESTS
+    QSKIP("ASAN build -- QtWebEngine is known to be broken, skipping");
+#else
+    {
+        WebRenderingTester tester;
+        LONG_STR_QCOMPARE(visualizeWhitespace(tester.asPlainText(source, UiUtils::FlowedFormat::FLOWED)),
+                          visualizeWhitespace(formattedFlowed));
+    }
+
+    {
+        WebRenderingTester tester;
+        LONG_STR_QCOMPARE(visualizeWhitespace(tester.asPlainText(source, UiUtils::FlowedFormat::PLAIN)),
+                          visualizeWhitespace(formattedPlain));
+    }
+
+    {
+        WebRenderingTester tester;
+        LONG_STR_QCOMPARE(visualizeWhitespace(tester.asPlainText(source, UiUtils::FlowedFormat::FLOWED, WebRenderingTester::RenderExpandEverythingCollapsed)),
+                 visualizeWhitespace(expandedFlowed));
+    }
+#endif
+#endif
+}
+
+void HtmlFormattingTest::testPlainTextFormattingViaPaste_data()
+{
+#ifdef TROJITA_HAVE_WEBENGINE
+
+    QTest::addColumn<QString>("source");
+    QTest::addColumn<QString>("formattedFlowed");
+    QTest::addColumn<QString>("formattedPlain");
+    QTest::addColumn<QString>("expandedFlowed");
+
+    QTest::newRow("no-quotes")
+            << QStringLiteral("Sample mail message.\n")
+            << QStringLiteral("Sample mail message.\n")
+            << QStringLiteral() << QStringLiteral();
+
+    QTest::newRow("no-quotes-flowed")
+            << QStringLiteral("This is something which is split \namong a few lines \n  like \n   this. ")
+            << QStringLiteral("This is something which is split among a few lines  like   this.")
+            << QStringLiteral("This is something which is split \namong a few lines \n  like \n   this. ")
+            << QStringLiteral();
+
+    QTest::newRow("quote-1")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>>trojita\nomacka")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> trojita\nomacka")
+            << QStringLiteral() << QStringLiteral();
+
+    QTest::newRow("quote-levels")
+            << QStringLiteral("Zero.\n>One\n>> Two\n>>>> Four-0\n>>>> Four-1\n>>>> Four-2\n>>>> Four-3\n>>>Three\nZeroB")
+            << QStringLiteral("Zero.\n> One\n>> Two ...\nZeroB")
+            << QStringLiteral()
+            << QStringLiteral("Zero.\n> One\n>> Two\n>>>> Four-0\n>>>> Four-1\n>>>> Four-2\n>>>> Four-3\n>>> Three\nZeroB");
+
+    // When the message ends with a quotation, i.e. with a block-level element, the selection which Chromium
+    // hands out is terminated by a newline. QtWebKit used to omit that trailing newline, so the expectations
+    // of the rows below differ from the historical WebKit ones by exactly that one character.
+    QTest::newRow("quoted-no-spacing")
+            << QStringLiteral("> foo\nbar\n> baz")
+            << QStringLiteral("> foo\nbar\n> baz\n")
+            << QStringLiteral() << QStringLiteral();
+
+    QTest::newRow("bottom-quoting")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n")
+            << QStringLiteral()
+            << QStringLiteral();
+
+    QTest::newRow("bottom-quoting-toobig")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n>> 666\n>> 666-2\n>> 666-3\n>> 666-4")
+            << QStringLiteral("Foo bar.\n> blesmrt ...\n")
+            << QStringLiteral()
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n>> 666\n>> 666-2\n>> 666-3\n>> 666-4\n");
+
+    QTest::newRow("different-quote-levels-not-flowed-together")
+            << QStringLiteral("Foo bar. \n> blesmrt \n>> 333")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n")
+            << QStringLiteral("Foo bar. \n> blesmrt \n>> 333\n")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n");
+
+    QTest::newRow("different-quote-levels-not-flowed-together-toobig")
+            << QStringLiteral("Foo bar. \n> blesmrt \n>> 333\n>> 666\n>> 666-2\n>> 666-3\n>> 666-4")
+            // The space right in front of "..." is a separator for copy-paste. The original space from the input
+            // is interpretted as a line mistakenly marked as flowed, but since the line of a paragraph cannot be
+            // flowed, it's a bug which we detect and throw it away.
+            << QStringLiteral("Foo bar.\n> blesmrt ...\n")
+            // On the other hand, we *do* expect two spaces here -- one for the non-flowed space,
+            // and the other one for our separator.
+            << QStringLiteral("Foo bar. \n> blesmrt  ...\n")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n>> 666\n>> 666-2\n>> 666-3\n>> 666-4\n");
+
+    QTest::newRow("nested-quotes-correct-indicator")
+            << QStringLiteral(">>> Three levels down.\n>> Two levels down.\n> One level down.\nReal mail.")
+            << QStringLiteral(">>> ...\n>> Two levels down. ...\n> One level down.\nReal mail.")
+            << QStringLiteral()
+            << QStringLiteral(">>> Three levels down.\n>> Two levels down.\n> One level down.\nReal mail.");
+
+    QString lipsum = QStringLiteral("Lorem ipsum dolor sit amet, consectetur adipisici elit, sed eiusmod tempor incidunt ut "
+                                    "labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco "
+                                    "laboris nisi ut aliquid ex ea commodi consequat. Quis aute iure reprehenderit in "
+                                    "voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint obcaecat "
+                                    "cupiditat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.");
+    QString shortLipsum = QString(lipsum + QLatin1Char(' ') + lipsum).left(5*160);
+
+    QTest::newRow("collapsed-last-quote")
+            << QStringLiteral("Some real text.\n> ") + lipsum + QLatin1Char(' ') + lipsum
+            << QStringLiteral("Some real text.\n> ") + shortLipsum + " ...\n"
+            << QString()
+            << QStringLiteral("Some real text.\n> ") + lipsum + QLatin1Char(' ') + lipsum + "\n";
+
+    QTest::newRow("quoted-common")
+            << QStringLiteral("On quinta-feira, 4 de outubro de 2012 15.46.57, André Somers wrote:\n"
+                                 "> If you think that running 21 threads on an 8 core system will run make \n"
+                                 "> your task go faster, then Thiago is right: you don't understand your \n"
+                                 "> problem.\n"
+                                 "If you run 8 threads on an 8-core system and they use the CPU fully, then \n"
+                                 "you're running as fast as you can.\n"
+                                 "\n"
+                                 "If you have more threads than the number of processors and if all threads are \n"
+                                 "ready to be executed, then the OS will schedule timeslices to each thread. \n"
+                                 "That means threads get executed and suspended all the time, sometimes \n"
+                                 "migrating between processors. That adds overhead.\n"
+                                 // yes, some parts have been removed here.
+                                 "\n"
+                                 "-- \n"
+                                 "Thiago's name goes here.\n")
+            << QStringLiteral("On quinta-feira, 4 de outubro de 2012 15.46.57, André Somers wrote:\n"
+                                 "> If you think that running 21 threads on an 8 core system will run make "
+                                 "your task go faster, then Thiago is right: you don't understand your "
+                                 "problem.\n"
+                                 "If you run 8 threads on an 8-core system and they use the CPU fully, then "
+                                 "you're running as fast as you can.\n"
+                                 "\n"
+                                 "If you have more threads than the number of processors and if all threads are "
+                                 "ready to be executed, then the OS will schedule timeslices to each thread. "
+                                 "That means threads get executed and suspended all the time, sometimes "
+                                 "migrating between processors. That adds overhead.\n"
+                                 "\n"
+                                 "-- \n"
+                                 "Thiago's name goes here.\n")
+            << QStringLiteral("On quinta-feira, 4 de outubro de 2012 15.46.57, André Somers wrote:\n"
+                                 "> If you think that running 21 threads on an 8 core system will run make \n"
+                                 "> your task go faster, then Thiago is right: you don't understand your \n"
+                                 "> problem.\n"
+                                 "If you run 8 threads on an 8-core system and they use the CPU fully, then \n"
+                                 "you're running as fast as you can.\n"
+                                 "\n"
+                                 "If you have more threads than the number of processors and if all threads are \n"
+                                 "ready to be executed, then the OS will schedule timeslices to each thread. \n"
+                                 "That means threads get executed and suspended all the time, sometimes \n"
+                                 "migrating between processors. That adds overhead.\n"
+                                 "\n"
+                                 "-- \n"
+                                 "Thiago's name goes here.\n")
+            << QString();
+
+    QTest::newRow("small-quotes-arent-collapsible")
+            << QStringLiteral("On Wednesday 09 January 2013 08:56:25 Jekyll Wu wrote:\n"
+                                 "> If you plan to \n"
+                                 "> use bugs.kde.org as the tracker, then you don't need to call \n"
+                                 "> setBugAddress() at all. The default value just works.\n"
+                                 "\n"
+                                 "Fixed.\n"
+                                 "\n"
+                                 "\n"
+                                 "> And don't forget to ask sysadmins to create a \"mangonel\" product on \n"
+                                 "> bugs.kde.org :)\n"
+                                 "\n"
+                                 "Done.\n"
+                                 "\n"
+                                 "Thanks for the review! :D\n"
+                                 "\n"
+                                 "-- \n"
+                                 "Martin Sandsmark\n"
+                                 "KDE\n")
+            << QStringLiteral("On Wednesday 09 January 2013 08:56:25 Jekyll Wu wrote:\n"
+                                 "> If you plan to use bugs.kde.org as the tracker, then you don't need to call setBugAddress() "
+                                 "at all. The default value just works.\n"
+                                 "\n"
+                                 "Fixed.\n"
+                                 "\n"
+                                 "\n"
+                                 "> And don't forget to ask sysadmins to create a \"mangonel\" product on bugs.kde.org :)\n"
+                                 "\n"
+                                 "Done.\n"
+                                 "\n"
+                                 "Thanks for the review! :D\n"
+                                 "\n"
+                                 "-- \n"
+                                 "Martin Sandsmark\n"
+                                 "KDE\n")
+            << QStringLiteral("On Wednesday 09 January 2013 08:56:25 Jekyll Wu wrote:\n"
+                                 "> If you plan to \n"
+                                 "> use bugs.kde.org as the tracker, then you don't need to call \n"
+                                 "> setBugAddress() at all. The default value just works.\n"
+                                 "\n"
+                                 "Fixed.\n"
+                                 "\n"
+                                 "\n"
+                                 "> And don't forget to ask sysadmins to create a \"mangonel\" product on \n"
+                                 "> bugs.kde.org :)\n"
+                                 "\n"
+                                 "Done.\n"
+                                 "\n"
+                                 "Thanks for the review! :D\n"
+                                 "\n"
+                                 "-- \n"
+                                 "Martin Sandsmark\n"
+                                 "KDE\n")
+            << QString();
+
+    // https://bugs.kde.org/show_bug.cgi?id=337919
+    QTest::newRow("blank-line-separator")
+            << QStringLiteral("First para. \n\nSecond para.\n\n\nThird para.")
+            << QStringLiteral("First para. \n\nSecond para.\n\n\nThird para.")
+            << QStringLiteral("First para. \n\nSecond para.\n\n\nThird para.")
+            << QStringLiteral("First para. \n\nSecond para.\n\n\nThird para.");
+
+    QTest::newRow("blank-line-separator-of-quoted")
+            << QStringLiteral("> First para. \n>\n> Second para.\n>\n>\n>Third para.")
+            << QStringLiteral("> First para. \n> \n> Second para.\n> \n> \n> Third para. ...\n")
+            << QStringLiteral("> First para. \n> \n> Second para.\n> \n> \n> Third para. ...\n")
+            << QStringLiteral("> First para. \n> \n> Second para.\n> \n> \n> Third para.\n");
+
+    QTest::newRow("blanks-in-different-levels")
+            << QStringLiteral("Yesterday: \n>> Test2A. \n>>\n>> Test2B \n>>\nTest0. \n> Test1A. \n> \n>Test 1B. ")
+            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.\n")
+            << QStringLiteral("Yesterday: \n>> Test2A. \n>> \n>> Test2B \n>> \nTest0. \n> Test1A. \n> \n> Test 1B. \n")
+            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.\n");
+
+    QTest::newRow("kmail-spaces-in-quotes")
+            << QStringLiteral("On Wednesday 12 of November 2014 06:54:53 John Layt wrote:\r\n"
+                       "> On 8 November 2014 08:45, John Layt <jlayt@kde.org> wrote:\r\n"
+                       "> > Hi,\r\n"
+                       "> > \r\n"
+                       "> > Just checking, has the sponsorship budget been approved (so I can book\r\n"
+                       "> > flights before they cost silly amounts), and has accommodation been\r\n"
+                       "> > sorted yet or do we need to do it ourselves?\r\n"
+                       "> \r\n"
+                       "> Ping?\r\n"
+                       "\r\n"
+                       "CC'd Michael directly in case he missed the emails between all the jenkins \r\n"
+                       "spam. I'd like to have this sorted out soon too  :)\r\n")
+            << QStringLiteral("On Wednesday 12 of November 2014 06:54:53 John Layt wrote:\n"
+                       "> On 8 November 2014 08:45, John Layt <jlayt@kde.org> wrote:\n"
+                       "> > Hi,\n"
+                       // This might be surprising at first, but "> > > " is actually correct here.
+                       // The first ">" is the quote level, second ">" is the second ">" from the first line,
+                       // and because that line ends with a space, it's a flowed line, and therefore the next
+                       // line should be joined in there. The next line has a quote depth of one (the matching
+                       // stops at first space), and then again actually starts with another ">".
+                       // Therefore ">" for a quote prefix, " " as a spearator, and "> > Just..." as actual content.
+                       "> > > Just checking, has the sponsorship budget been approved (so I can book\n"
+                       "> > flights before they cost silly amounts), and has accommodation been\n"
+                       "> > sorted yet or do we need to do it ourselves?\n"
+                       "> \n"
+                       "> Ping?\n"
+                       "\n"
+                       "CC'd Michael directly in case he missed the emails between all the jenkins spam. I'd like to have this sorted out soon too  :)\n")
+            << QStringLiteral("On Wednesday 12 of November 2014 06:54:53 John Layt wrote:\n"
+                       "> On 8 November 2014 08:45, John Layt <jlayt@kde.org> wrote:\n"
+                       ">> Hi,\n"
+                       ">> \n"
+                       ">> Just checking, has the sponsorship budget been approved (so I can book\n"
+                       ">> flights before they cost silly amounts), and has accommodation been\n"
+                       ">> sorted yet or do we need to do it ourselves?\n"
+                       "> \n"
+                       "> Ping?\n"
+                       "\n"
+                       "CC'd Michael directly in case he missed the emails between all the jenkins \n"
+                       "spam. I'd like to have this sorted out soon too  :)\n")
+            << QStringLiteral("On Wednesday 12 of November 2014 06:54:53 John Layt wrote:\n"
+                       "> On 8 November 2014 08:45, John Layt <jlayt@kde.org> wrote:\n"
+                       "> > Hi,\n"
+                       // See above for that "weird" "> > > ".
+                       "> > > Just checking, has the sponsorship budget been approved (so I can book\n"
+                       "> > flights before they cost silly amounts), and has accommodation been\n"
+                       "> > sorted yet or do we need to do it ourselves?\n"
+                       "> \n"
+                       "> Ping?\n"
+                       "\n"
+                       "CC'd Michael directly in case he missed the emails between all the jenkins spam. I'd like to have this sorted out soon too  :)\n");
+#else
+    QSKIP("Test requires Qt WebEngine");
+#endif
+}
+
+void HtmlFormattingTest::testPlainTextFormattingViaPasteDelSp()
+{
+    QFETCH(QString, source);
+    QFETCH(QString, expandedFlowed);
+    QFETCH(QString, expandedFlowedDelSp);
+
+#ifdef TROJITA_HAVE_WEBENGINE
+#ifdef SKIP_WEBENGINE_TESTS
+    QSKIP("ASAN build -- QtWebEngine is known to be broken, skipping");
+#else
+    {
+        WebRenderingTester tester;
+        LONG_STR_QCOMPARE(visualizeWhitespace(tester.asPlainText(source, UiUtils::FlowedFormat::FLOWED, WebRenderingTester::RenderExpandEverythingCollapsed)),
+                 visualizeWhitespace(expandedFlowed));
+    }
+    {
+        WebRenderingTester tester;
+        LONG_STR_QCOMPARE(visualizeWhitespace(tester.asPlainText(source, UiUtils::FlowedFormat::FLOWED_DELSP, WebRenderingTester::RenderExpandEverythingCollapsed)),
+                 visualizeWhitespace(expandedFlowedDelSp));
+    }
+#endif
+#endif
+}
+
+
+void HtmlFormattingTest::testPlainTextFormattingViaPasteDelSp_data()
+{
+#ifdef TROJITA_HAVE_WEBENGINE
+    QTest::addColumn<QString>("source");
+    QTest::addColumn<QString>("expandedFlowed");
+    QTest::addColumn<QString>("expandedFlowedDelSp");
+
+    QTest::newRow("no-quotes")
+            << QStringLiteral("Sample mail message.\n")
+            << QStringLiteral("Sample mail message.\n")
+            << QStringLiteral("Sample mail message.\n");
+
+    QTest::newRow("no-quotes-flowed")
+            << QStringLiteral("This is something which is split \namong a \n few lines \n  like \n   this. ")
+            << QStringLiteral("This is something which is split among a few lines  like   this.")
+            // yes, "afew" -- that's because of space stuffing.
+            << QStringLiteral("This is something which is splitamong afew lines like  this.");
+
+    QTest::newRow("quote-1")
+            << QStringLiteral("Foo bar. \n> blesmrt\n>> trojita \n omacka")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> trojita\nomacka")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> trojita\nomacka");
+
+    // https://bugs.kde.org/show_bug.cgi?id=337919
+    QTest::newRow("blank-line-separator")
+            << QStringLiteral("First para. \n\nSecond para.\n\n\nThird para.")
+            << QStringLiteral("First para. \n\nSecond para.\n\n\nThird para.")
+            << QStringLiteral("First para.\n\nSecond para.\n\n\nThird para.");
+
+    QTest::newRow("blank-line-separator-of-quoted")
+            << QStringLiteral("> First para. \n>\n> Second para.\n>\n>\n>Third para.")
+            << QStringLiteral("> First para. \n> \n> Second para.\n> \n> \n> Third para.\n")
+            << QStringLiteral("> First para.\n> \n> Second para.\n> \n> \n> Third para.\n");
+
+    // ...and the trailing newline after the final quotation, see testPlainTextFormattingViaPaste_data()
+    QTest::newRow("blanks-in-different-levels")
+            << QStringLiteral("Yesterday: \n>> Test2A. \n>>\n>> Test2B \n>>\nTest0. \n> Test1A. \n> \n>Test 1B. ")
+            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.\n")
+            << QStringLiteral("Yesterday:\n>> Test2A.\n>> \n>> Test2B\n>> \nTest0.\n> Test1A.\n> \n> Test 1B.\n");
+#else
+    QSKIP("Test requires Qt WebEngine");
+#endif
 }
 
 /** @short Test that the link recognition in plaintext -> HTML formatting recognizes the interesting links */

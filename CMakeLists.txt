@@ -938,6 +938,13 @@ if(BUILD_TESTING)
         PRIVATE
             Qt::Widgets
     )
+    if(WITH_WEBENGINE)
+        # Needed for the rendering/paste tests which run the plaintext through an actual QWebEngineView
+        target_link_libraries(test_Html_formatting
+            PRIVATE
+                Qt6::WebEngineWidgets
+        )
+    endif()
     trojita_test(Imap Imap_DisappearingMailboxes)
     trojita_test(Imap Imap_Idle)
     trojita_test(Imap Imap_LowLevelParser)
