@@ -111,12 +111,13 @@ EmbeddedWebView::EmbeddedWebView(QWidget *parent, QNetworkAccessManager *network
 
     // Ownership/destruction order matters: the page must be destroyed before the
     // profile it uses, or QtWebEngine warns ("Release of profile requested but
-    // WebEnginePage still not deleted") and mis-orders Chromium teardown. Create
-    // the page parentless so setPage() transfers ownership to the view; the view
-    // then deletes it in ~QWebEngineView, which runs before the profile (a child
-    // of the view) is destroyed in ~QObject. (Parenting the page to the profile
-    // is wrong: ~QWebEngineProfile releases the profile before destroying its
-    // children, so the page would still be alive at that point.)
+    // WebEnginePage still not deleted") and mis-orders Chromium teardown. The
+    // profile is owned by the network access manager (shared per MessageView),
+    // which outlives every message page. We create the page parentless so
+    // setPage() transfers its ownership to this view; the page is thus destroyed
+    // with the view, while the profile lives on with the NAM -- so the profile
+    // always outlives its pages. (In the fallback with no NAM the profile is a
+    // child of the view; the page, view-owned, is still torn down first.)
     auto *pg = new ErrorCheckingPage(m_profile, nullptr);
     setPage(pg);
 
