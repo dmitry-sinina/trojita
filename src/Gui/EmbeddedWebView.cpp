@@ -174,8 +174,9 @@ EmbeddedWebView::EmbeddedWebView(QWidget *parent, QNetworkAccessManager *network
 
 void EmbeddedWebView::constrainSize()
 {
-    // The width is driven by the layout (Expanding policy fills the cell), so
-    // there is no width to compute. This runs on a genuine window/scroll-area
+    // The width is driven by the layout (Expanding policy fills the cell) -- or
+    // pinned via setStaticWidth() for large plain-text parts -- so there is no
+    // width to compute here. This runs on a genuine window/scroll-area
     // resize: drop the height lock and reset to a 1px viewport so the next
     // contentsSizeChanged reports the true content height for the new width and
     // re-locks. (Scrollbar-induced width jitter does not resize the scroll area,
@@ -229,9 +230,9 @@ void EmbeddedWebView::handlePageLoadFinished()
     // QWebEnginePage::contentsSizeChanged only fires when the content is taller
     // than the current viewport, so short messages that fit never emit it and
     // would stay at their initial (near-zero) height. Poll the size explicitly
-    // once the load has settled; the tolerance check in handleContentsSizeChanged
-    // keeps this from looping. A deferred call gives the render process a moment
-    // to publish the final layout size.
+    // once the load has settled; handleContentsSizeChanged() takes this one
+    // measurement and then locks (m_heightLocked), so this cannot loop. A deferred
+    // call gives the render process a moment to publish the final layout size.
     QTimer::singleShot(0, this, [this]() {
         if (page())
             handleContentsSizeChanged(page()->contentsSize());
@@ -446,6 +447,22 @@ QWidget *EmbeddedWebView::scrollParent() const
 void EmbeddedWebView::setStaticWidth(int staticWidth)
 {
     m_staticWidth = staticWidth;
+    // Large plain-text parts are rendered at a fixed column width with word
+    // wrapping disabled (see SimplePartWidget): pin the view to that width instead
+    // of letting it stretch to the layout, so huge text is not reflowed on every
+    // resize and the enclosing scroll area scrolls horizontally instead. The
+    // normal (dynamic) case keeps the Expanding, layout-driven width that avoids
+    // the horizontal-scrollbar oscillation. Static-width views are also exempted
+    // from the resize-driven constrainSize() in eventFilter(), so pinning the
+    // width here cannot start an oscillation.
+    if (m_staticWidth > 0) {
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+        setFixedWidth(m_staticWidth);
+    } else {
+        setMaximumWidth(QWIDGETSIZE_MAX);
+        setMinimumWidth(0);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
 }
 
 int EmbeddedWebView::staticWidth() const
