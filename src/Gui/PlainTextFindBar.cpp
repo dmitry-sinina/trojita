@@ -22,6 +22,7 @@
 
 #include "PlainTextFindBar.h"
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -150,7 +151,11 @@ void PlainTextFindBar::notifyMatch(bool match)
         return;
     }
     const QColor tint = match ? QColor(0, 0xff, 0, 0x20) : QColor(0xff, 0, 0, 0x20);
-    QPalette p;
+    // Tint on top of the theme palette (via QApplication::palette) rather than a
+    // fresh default QPalette, so the feedback colour stays correct under dark
+    // themes. We deliberately do NOT start from m_lineEdit->palette(), which may
+    // already carry a previous tint and would compound across successive searches.
+    QPalette p = QApplication::palette(m_lineEdit);
     p.setColor(QPalette::Base, UiUtils::tintColor(p.color(QPalette::Base), tint));
     m_lineEdit->setPalette(p);
 }

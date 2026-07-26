@@ -34,6 +34,18 @@ namespace Imap
 namespace Network
 {
 
+/** @short Does @p idx fall inside the [topLeft, bottomRight] block of a
+    dataChanged() signal? Qt may coalesce several indexes into one signal, so a
+    plain topLeft == idx test can miss the update we are waiting for. */
+static bool indexInDataChangedRange(const QModelIndex &idx, const QModelIndex &topLeft, const QModelIndex &bottomRight)
+{
+    return idx.isValid()
+            && topLeft.model() == idx.model()
+            && topLeft.parent() == idx.parent()
+            && topLeft.row() <= idx.row() && idx.row() <= bottomRight.row()
+            && topLeft.column() <= idx.column() && idx.column() <= bottomRight.column();
+}
+
 MsgPartSchemeHandler::MsgPartSchemeHandler(MsgPartNetAccessManager *nam, QObject *parent):
     QWebEngineUrlSchemeHandler(parent), m_nam(nam)
 {
@@ -90,8 +102,7 @@ MsgPartWebEngineReply::MsgPartWebEngineReply(QWebEngineUrlRequestJob *job, const
     // Deliver whenever the data for this part arrives.
     connect(m_part.model(), &QAbstractItemModel::dataChanged, this,
             [this](const QModelIndex &topLeft, const QModelIndex &bottomRight) {
-                Q_UNUSED(bottomRight);
-                if (m_part.isValid() && topLeft.model() == m_part.model() && topLeft == m_part)
+                if (indexInDataChangedRange(m_part, topLeft, bottomRight))
                     trySend();
             });
 

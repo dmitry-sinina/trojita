@@ -96,10 +96,14 @@ FindBar::FindBar(QWidget *parent)
     connect(m_matchCase, &QAbstractButton::toggled, this, &FindBar::matchCaseUpdate);
     layout->addWidget(m_matchCase);
 
-    // Hightlight All. On by default
+    // Highlight All. QtWebEngine always highlights every match as part of
+    // findText() and offers no way to turn that off per search, so this toggle
+    // cannot be honoured. Keep the widget (and its "checked" state) so the rest of
+    // the code is unchanged, but hide it to avoid presenting a control that does
+    // nothing. See updateHighlight().
     m_highlightAll->setCheckState(Qt::Checked);
     m_highlightAll->setTristate(false);
-    connect(m_highlightAll, &QAbstractButton::toggled, this, &FindBar::updateHighlight);
+    m_highlightAll->hide();
     layout->addWidget(m_highlightAll);
 
     // stretching widget on the left
@@ -242,9 +246,12 @@ void FindBar::matchCaseUpdate()
 void FindBar::updateHighlight()
 {
     Q_ASSERT(m_associatedWebView);
-    // QtWebEngine highlights all matches as part of findText(); we only need to
-    // clear the highlight when the bar is hidden or highlighting is disabled.
-    if (isHidden() || !highlightAllState())
+    // QtWebEngine highlights *all* matches as an inseparable part of findText();
+    // there is no current-match-only mode, so highlightAllState() cannot actually
+    // be enforced (any subsequent search would re-highlight everything). We
+    // therefore ignore it here and only clear highlights when the bar is hidden.
+    // The "Highlight all" checkbox is hidden for the same reason (see ctor).
+    if (isHidden())
         m_associatedWebView->page()->findText(QString());
 }
 

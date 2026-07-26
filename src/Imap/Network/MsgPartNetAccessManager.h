@@ -22,6 +22,7 @@
 #ifndef MSGPARTNETACCESSMANAGER_H
 #define MSGPARTNETACCESSMANAGER_H
 
+#include <atomic>
 #include <QNetworkAccessManager>
 #include <QPersistentModelIndex>
 
@@ -59,7 +60,10 @@ public slots:
 private:
     QPersistentModelIndex message;
 
-    bool externalsEnabled;
+    // Read by the QtWebEngine ExternalContentInterceptor, which may run on a
+    // different (QtWebEngine I/O) thread than the one that flips the flag via
+    // setExternalsEnabled(), so keep access atomic to avoid a data race.
+    std::atomic<bool> externalsEnabled;
     QMap<QString, QString> m_mimeTypeFixups;
 
     MsgPartNetAccessManager(const MsgPartNetAccessManager &); // don't implement

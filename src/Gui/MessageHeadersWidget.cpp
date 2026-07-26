@@ -56,8 +56,15 @@ MessageHeadersWidget::MessageHeadersWidget(QWidget *parent, const QModelIndex &m
     if (m_headerPart.isValid()) {
         connect(m_headerPart.model(), &QAbstractItemModel::dataChanged, this,
                 [this](const QModelIndex &topLeft, const QModelIndex &bottomRight) {
-                    Q_UNUSED(bottomRight);
-                    if (m_headerPart.isValid() && topLeft == m_headerPart)
+                    // dataChanged() may cover a range of indexes, so check whether
+                    // m_headerPart lies within [topLeft, bottomRight] rather than
+                    // only reacting to an exact topLeft match -- otherwise the
+                    // window can stay stuck on "Loading..." after the data arrives.
+                    if (m_headerPart.isValid()
+                            && topLeft.model() == m_headerPart.model()
+                            && topLeft.parent() == m_headerPart.parent()
+                            && topLeft.row() <= m_headerPart.row() && m_headerPart.row() <= bottomRight.row()
+                            && topLeft.column() <= m_headerPart.column() && m_headerPart.column() <= bottomRight.column())
                         updateText();
                 });
         m_headerPart.data(Imap::Mailbox::RolePartData); // trigger the fetch

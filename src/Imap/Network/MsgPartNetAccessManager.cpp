@@ -67,7 +67,11 @@ bool MsgPartNetAccessManager::areExternalsEnabled() const
 
 void MsgPartNetAccessManager::emitRequestingExternal(const QUrl &url)
 {
-    emit requestingExternal(url);
+    // The QtWebEngine request interceptor may call this from QtWebEngine's I/O
+    // thread, so post the signal emission to the NAM's own thread instead of
+    // emitting across a thread boundary. If we are already on the right thread
+    // this simply runs on the next event-loop iteration.
+    QMetaObject::invokeMethod(this, [this, url]() { emit requestingExternal(url); }, Qt::QueuedConnection);
 }
 
 /** @short Prepare a network request
