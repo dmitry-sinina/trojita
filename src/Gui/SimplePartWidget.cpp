@@ -28,6 +28,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
+#include <QTextDocument>
 #include <QWheelEvent>
 
 #include "configure.cmake.h"
@@ -164,13 +165,22 @@ QString SimplePartWidget::quoteMe() const
 
     // m_cachedText is populated asynchronously by page()->toPlainText() once the
     // view has loaded. Replying/forwarding right after opening a message can beat
-    // that callback, which would otherwise lose the quoted body. For text/plain
-    // parts we can fall back to the model's already-decoded Unicode text, which is
-    // exactly what would be quoted anyway.
+    // that callback, which would otherwise lose the quoted body. Fall back to the
+    // model's already-decoded text so a quote is still produced.
     if (m_cachedText.isEmpty() && m_partIndex.isValid()
-            && m_partIndex.data(Imap::Mailbox::RolePartMimeType).toString() == QLatin1String("text/plain")
             && m_partIndex.data(Imap::Mailbox::RoleIsFetched).toBool()) {
-        return m_partIndex.data(Imap::Mailbox::RolePartUnicodeText).toString();
+        const QString mimeType = m_partIndex.data(Imap::Mailbox::RolePartMimeType).toString();
+        const QString text = m_partIndex.data(Imap::Mailbox::RolePartUnicodeText).toString();
+        if (mimeType == QLatin1String("text/plain")) {
+            // The decoded text is exactly what would be quoted anyway.
+            return text;
+        } else if (mimeType == QLatin1String("text/html")) {
+            // Strip the markup to plain text, mirroring what page()->toPlainText()
+            // would eventually yield for an HTML-only message.
+            QTextDocument doc;
+            doc.setHtml(text);
+            return doc.toPlainText();
+        }
     }
 
     return m_cachedText;

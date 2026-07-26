@@ -58,6 +58,13 @@ void MsgPartSchemeHandler::setBodyStyle(const QString &cssRules)
 
 void MsgPartSchemeHandler::requestStarted(QWebEngineUrlRequestJob *job)
 {
+    // Unlike QWebEngineUrlRequestInterceptor (which may run on QtWebEngine's I/O
+    // thread -- see ExternalContentInterceptor and MsgPartNetAccessManager), a
+    // QWebEngineUrlSchemeHandler's requestStarted() is always invoked on the GUI
+    // thread, the same thread the IMAP model and setBodyStyle() live on. It is
+    // therefore safe to read the model (modelMessage()/pathToPart()/part data) and
+    // m_bodyStyle directly here without synchronisation; the QWebEngineUrlRequestJob
+    // and its reply device are likewise GUI-thread objects.
     const QModelIndex message = m_nam->modelMessage();
     if (!message.isValid()) {
         // The message got removed in the meanwhile
