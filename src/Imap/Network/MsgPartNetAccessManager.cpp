@@ -55,6 +55,25 @@ void MsgPartNetAccessManager::setModelMessage(const QModelIndex &message_)
     message = message_;
 }
 
+QModelIndex MsgPartNetAccessManager::modelMessage() const
+{
+    return message;
+}
+
+bool MsgPartNetAccessManager::areExternalsEnabled() const
+{
+    return externalsEnabled.load();
+}
+
+void MsgPartNetAccessManager::emitRequestingExternal(const QUrl &url)
+{
+    // The QtWebEngine request interceptor may call this from QtWebEngine's I/O
+    // thread, so post the signal emission to the NAM's own thread instead of
+    // emitting across a thread boundary. If we are already on the right thread
+    // this simply runs on the next event-loop iteration.
+    QMetaObject::invokeMethod(this, [this, url]() { emit requestingExternal(url); }, Qt::QueuedConnection);
+}
+
 /** @short Prepare a network request
 
 This function handles delegating access to the other body parts using various schemes (ie. the special trojita-imap:// one used
@@ -106,7 +125,7 @@ QNetworkReply *MsgPartNetAccessManager::createRequest(Operation op, const QNetwo
     } else {
         // Regular access -- we've got to check policy here
         if (req.url().scheme() == QLatin1String("http") || req.url().scheme() == QLatin1String("https")) {
-            if (externalsEnabled) {
+            if (externalsEnabled.load()) {
                 return QNetworkAccessManager::createRequest(op, req, outgoingData);
             } else {
                 emit requestingExternal(req.url());

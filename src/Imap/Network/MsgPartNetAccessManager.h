@@ -22,6 +22,7 @@
 #ifndef MSGPARTNETACCESSMANAGER_H
 #define MSGPARTNETACCESSMANAGER_H
 
+#include <atomic>
 #include <QNetworkAccessManager>
 #include <QPersistentModelIndex>
 
@@ -33,13 +34,18 @@ namespace Imap
 namespace Network
 {
 
-/** @short Implement access to the MIME Parts of the current message and optiojnally also to the public Internet */
+/** @short Implement access to the MIME Parts of the current message and optionally also to the public Internet */
 class MsgPartNetAccessManager : public QNetworkAccessManager
 {
     Q_OBJECT
 public:
     explicit MsgPartNetAccessManager(QObject *parent=nullptr);
     void setModelMessage(const QModelIndex &message);
+    QModelIndex modelMessage() const;
+    bool areExternalsEnabled() const;
+    /** @short Emit requestingExternal(); used by the QtWebEngine interceptor, which
+        is the external-content chokepoint when rendering via WebEngine. */
+    void emitRequestingExternal(const QUrl &url);
     static QModelIndex pathToPart(const QModelIndex &message, const QByteArray &path);
     static QModelIndex cidToPart(const QModelIndex &rootIndex, const QByteArray &cid);
     QString translateToSupportedMimeType(const QString &originalMimeType) const;
@@ -54,7 +60,10 @@ public slots:
 private:
     QPersistentModelIndex message;
 
-    bool externalsEnabled;
+    // Read by the QtWebEngine ExternalContentInterceptor, which may run on a
+    // different (QtWebEngine I/O) thread than the one that flips the flag via
+    // setExternalsEnabled(), so keep access atomic to avoid a data race.
+    std::atomic<bool> externalsEnabled;
     QMap<QString, QString> m_mimeTypeFixups;
 
     MsgPartNetAccessManager(const MsgPartNetAccessManager &); // don't implement

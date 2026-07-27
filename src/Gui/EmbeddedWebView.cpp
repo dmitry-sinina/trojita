@@ -30,75 +30,130 @@
 #include <QDesktopServices>
 #include <QLayout>
 #include <QMouseEvent>
-#include <QNetworkReply>
 #include <QScrollBar>
 #include <QStyle>
 #include <QStyleFactory>
 #include <QTimer>
-#include <QWebFrame>
-#include <QWebHistory>
+
+#include <QtMath>
+#include <QWebEngineCookieStore>
+#include <QWebEnginePage>
+#include <QWebEngineProfile>
+#include <QWebEngineSettings>
+#include "Common/Application.h"
+#include "Imap/Model/Utils.h"
+#include "Imap/Network/MsgPartNetAccessManager.h"
+#include "Imap/Network/MsgPartSchemeHandler.h"
 
 #include <QDebug>
-
-namespace {
-
-/** @short RAII pattern for counter manipulation */
-class Incrementor {
-    int *m_int;
-public:
-    Incrementor(int *what): m_int(what)
-    {
-        ++(*m_int);
-    }
-    ~Incrementor()
-    {
-        --(*m_int);
-        Q_ASSERT(*m_int >= 0);
-    }
-};
-
-}
 
 namespace Gui
 {
 
 EmbeddedWebView::EmbeddedWebView(QWidget *parent, QNetworkAccessManager *networkManager, QSettings *profileSettings)
-    : QWebView(parent)
+    : QWebEngineView(parent)
     , m_scrollParent(nullptr)
-    , m_resizeInProgress(0)
+    , m_autoScrollPixels(0)
     , m_staticWidth(0)
     , m_settings(profileSettings)
+    , m_profile(nullptr)
+    , m_schemeHandler(nullptr)
+    , m_interceptor(nullptr)
+    , m_heightLocked(false)
+    // addCustomStylesheet() (called below, before loadColorScheme()) reads
+    // m_colorScheme, so it must have a defined value from the outset.
+    , m_colorScheme(ColorScheme::System)
 {
     // set to expanding, ie. "freely" - this is important so the widget will attempt to shrink below the sizehint!
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setFocusPolicy(Qt::StrongFocus); // not by the wheel
-    setPage(new ErrorCheckingPage(this));
-    page()->setNetworkAccessManager(networkManager);
 
-    QWebSettings *s = settings();
-    s->setAttribute(QWebSettings::JavascriptEnabled, false);
-    s->setAttribute(QWebSettings::JavaEnabled, false);
-    s->setAttribute(QWebSettings::PluginsEnabled, false);
-    s->setAttribute(QWebSettings::PrivateBrowsingEnabled, true);
-    s->setAttribute(QWebSettings::JavaEnabled, false);
-    s->setAttribute(QWebSettings::OfflineStorageDatabaseEnabled, false);
-    s->setAttribute(QWebSettings::OfflineWebApplicationCacheEnabled, false);
-    s->setAttribute(QWebSettings::LocalStorageDatabaseEnabled, false);
-    s->clearMemoryCaches();
+    // Share one off-the-record profile per MessageView, owned by (and thus keyed
+    // to) its network access manager. The NAM outlives the individual message
+    // pages (MessageView deletes the part widgets before the NAM), so the profile
+    // always outlives its pages -- which is exactly what QtWebEngine requires and
+    // avoids the "Release of profile requested but WebEnginePage still not
+    // deleted" warning that a per-view profile produced on every message switch.
+    // It also stops a multipart message from spinning up several Chromium profiles.
+    auto *nam = qobject_cast<Imap::Network::MsgPartNetAccessManager *>(networkManager);
+    const QString profileName = QStringLiteral("trojita-msgview-profile");
+    if (nam) {
+        m_profile = nam->findChild<QWebEngineProfile *>(profileName, Qt::FindDirectChildrenOnly);
+    }
+    if (!m_profile) {
+        // Off-the-record: no on-disk cache, cookies or storage, and fully separate
+        // from any other application's (e.g. the system browser's) data.
+        m_profile = new QWebEngineProfile(nam ? static_cast<QObject *>(nam) : this);
+        m_profile->setObjectName(profileName);
+        m_profile->setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
+        m_profile->setHttpCacheType(QWebEngineProfile::NoCache);
+        // Preserve the Trojita-specific User-Agent the WebKit backend used (via
+        // UserAgentWebPage) instead of leaking Chromium's default UA when the user
+        // enables remote content.
+        m_profile->setHttpUserAgent(QStringLiteral("Trojita/%1; %2")
+                                        .arg(Common::Application::version, Imap::Mailbox::systemPlatformVersion()));
+        // Email needs no cookies at all; block every cookie so nothing is ever
+        // stored or sent, not even in memory for the current session.
+        m_profile->cookieStore()->setCookieFilter([](const QWebEngineCookieStore::FilterRequest &) {
+            return false;
+        });
+        if (nam) {
+            // Serve inline body parts (cid:, trojita-imap:) from the message model.
+            m_schemeHandler = new Imap::Network::MsgPartSchemeHandler(nam, m_profile);
+            m_profile->installUrlSchemeHandler(QByteArrayLiteral("cid"), m_schemeHandler);
+            m_profile->installUrlSchemeHandler(QByteArrayLiteral("trojita-imap"), m_schemeHandler);
+            // Default-deny external (http/https) content, driving the suppression banner.
+            m_interceptor = new Imap::Network::ExternalContentInterceptor(nam, m_profile);
+            m_profile->setUrlRequestInterceptor(m_interceptor);
+        }
+    } else {
+        // Reusing the shared profile: grab its scheme handler so this view can
+        // still push its colour-scheme <style> into served HTML.
+        m_schemeHandler = m_profile->findChild<Imap::Network::MsgPartSchemeHandler *>(QString(), Qt::FindDirectChildrenOnly);
+    }
 
-    page()->setLinkDelegationPolicy(QWebPage::DelegateAllLinks);
-    connect(this, &QWebView::linkClicked, this, &EmbeddedWebView::slotLinkClicked);
-    connect(this, &QWebView::loadFinished, this, &EmbeddedWebView::handlePageLoadFinished);
-    connect(page()->mainFrame(), &QWebFrame::contentsSizeChanged, this, &EmbeddedWebView::handlePageLoadFinished);
+    // Ownership/destruction order matters: the page must be destroyed before the
+    // profile it uses, or QtWebEngine warns ("Release of profile requested but
+    // WebEnginePage still not deleted") and mis-orders Chromium teardown. The
+    // profile is owned by the network access manager (shared per MessageView),
+    // which outlives every message page. We create the page parentless so
+    // setPage() transfers its ownership to this view; the page is thus destroyed
+    // with the view, while the profile lives on with the NAM -- so the profile
+    // always outlives its pages. (In the fallback with no NAM the profile is a
+    // child of the view; the page, view-owned, is still torn down first.)
+    auto *pg = new ErrorCheckingPage(m_profile, nullptr);
+    setPage(pg);
 
-    // Scrolling is implemented on upper layers
-    page()->mainFrame()->setScrollBarPolicy(Qt::Horizontal, Qt::ScrollBarAlwaysOff);
-    page()->mainFrame()->setScrollBarPolicy(Qt::Vertical, Qt::ScrollBarAlwaysOff);
+    QWebEngineSettings *s = pg->settings();
+    s->setAttribute(QWebEngineSettings::JavascriptEnabled, false);
+    s->setAttribute(QWebEngineSettings::LocalStorageEnabled, false);
+    s->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, false);
+    s->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls, false);
+    s->setAttribute(QWebEngineSettings::ErrorPageEnabled, false);
+    s->setAttribute(QWebEngineSettings::ScreenCaptureEnabled, false);
+    s->setAttribute(QWebEngineSettings::PluginsEnabled, false);
+    // Hide the page's own scrollbars. Scrolling is handled by the enclosing
+    // scroll area; without this, sub-pixel rounding (content ~0.5px wider/taller
+    // than the viewport) makes WebEngine show spurious scrollbars, most visibly a
+    // permanent horizontal one. Wheel/keyboard scrolling still works for the rare
+    // over-long message that scrolls internally.
+    s->setAttribute(QWebEngineSettings::ShowScrollBars, false);
 
-    // Setup shortcuts for standard actions
-    QAction *copyAction = page()->action(QWebPage::Copy);
+    // Setup shortcut for the standard copy action
+    QAction *copyAction = pg->action(QWebEnginePage::Copy);
     copyAction->setShortcut(tr("Ctrl+C"));
     addAction(copyAction);
+
+    // The contents size is reported asynchronously; it drives our height.
+    connect(pg, &QWebEnginePage::contentsSizeChanged, this, &EmbeddedWebView::handleContentsSizeChanged);
+    connect(this, &QWebEngineView::loadFinished, this, &EmbeddedWebView::handlePageLoadFinished);
+    connect(this, &QWebEngineView::loadStarted, this, [this]() {
+        // Start each load unlocked and with a small viewport so the first
+        // contentsSize we see is the true content height, not a viewport-coupled
+        // value.
+        m_heightLocked = false;
+        setFixedHeight(1);
+    });
 
     m_autoScrollTimer = new QTimer(this);
     m_autoScrollTimer->setInterval(50);
@@ -119,70 +174,188 @@ EmbeddedWebView::EmbeddedWebView(QWidget *parent, QNetworkAccessManager *network
 
 void EmbeddedWebView::constrainSize()
 {
-    Incrementor dummy(&m_resizeInProgress);
-
-    if (!(m_scrollParent && page() && page()->mainFrame()))
-        return; // should not happen but who knows
-
-    // Prevent expensive operation where a resize triggers one extra resizing operation.
-    // This is very visible on large attachments, and in fact could possibly lead to recursion as the
-    // contentsSizeChanged signal is connected to handlePageLoadFinished.
-    if (m_resizeInProgress > 1)
-        return;
-
-    // the m_scrollParentPadding measures the summed up horizontal paddings of this view compared to
-    // its m_scrollParent
-    setMinimumSize(0,0);
-    setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
-    if (m_staticWidth) {
-        resize(m_staticWidth, QWIDGETSIZE_MAX - 1);
-        page()->setViewportSize(QSize(m_staticWidth, 32));
-    } else {
-        // resize so that the viewport has much vertical and wanted horizontal space
-        resize(m_scrollParent->width() - m_scrollParentPadding, QWIDGETSIZE_MAX);
-        // resize the PAGES viewport to this width and a minimum height
-        page()->setViewportSize(QSize(m_scrollParent->width() - m_scrollParentPadding, 32));
-    }
-    // now the page has an idea about it's demanded size
-    const QSize bestSize = page()->mainFrame()->contentsSize();
-    // set the viewport to that size! - Otherwise it'd still be our "suggestion"
-    page()->setViewportSize(bestSize);
-    // fix the widgets size so the layout doesn't have much choice
-    setFixedSize(bestSize);
-    m_sizeContrainTimer->stop(); // we caused spurious resize events
+    // The width is driven by the layout (Expanding policy fills the cell) -- or
+    // pinned via setStaticWidth() for large plain-text parts -- so there is no
+    // width to compute here. This runs on a genuine window/scroll-area
+    // resize: drop the height lock and reset to a 1px viewport so the next
+    // contentsSizeChanged reports the true content height for the new width and
+    // re-locks. (Scrollbar-induced width jitter does not resize the scroll area,
+    // so it does not reach here and cannot start an oscillation.)
+    m_sizeContrainTimer->stop();
+    m_heightLocked = false;
+    setFixedHeight(1);
 }
 
-void EmbeddedWebView::slotLinkClicked(const QUrl &url)
+void EmbeddedWebView::handleContentsSizeChanged(const QSizeF &size)
 {
-    // Only allow external http:// and https:// links for safety reasons
-    if (url.scheme().toLower() == QLatin1String("http") || url.scheme().toLower() == QLatin1String("https")) {
-        QDesktopServices::openUrl(url);
-    } else if (url.scheme().toLower() == QLatin1String("mailto")) {
-        // The mailto: scheme is registered by Gui::MainWindow and handled internally;
-        // even if it wasn't, opening a third-party application in response to a
-        // user-initiated click does not pose a security risk
-        QUrl betterUrl(url);
-        betterUrl.setScheme(url.scheme().toLower());
-        QDesktopServices::openUrl(betterUrl);
+    // We must size the widget to the content height (the enclosing scroll area
+    // does the scrolling for normal messages), but QWebEngineView is its own
+    // viewport, so the reported content height can depend on the current widget
+    // height -- for some messages even inversely -- and naive chasing loops
+    // forever. Strategy: take the height ONCE, from the first measurement after a
+    // load (loadStarted forces a 1px viewport, at which the reported size is the
+    // true content height), then LOCK it and ignore every further signal. A real
+    // reflow (the window being resized) unlocks us via constrainSize(); we must
+    // NOT unlock on the small width jitter caused by the outer scrollbar toggling,
+    // or that becomes a fresh oscillation.
+    if (m_heightLocked)
+        return;
+
+    const int wanted = qCeil(size.height());
+    if (wanted <= 0)
+        return; // nothing rendered yet (0px viewport); wait for a real measurement
+
+    // Unlike WebKit's QWebView (a CPU-raster widget that can be made arbitrarily
+    // tall inside an outer scroll area), QWebEngineView is GPU-composited and its
+    // backing texture is bounded by the max texture size (~16384px * devicePixel
+    // ratio). Messages that fit are sized exactly to their content; taller ones
+    // are bounded to the visible viewport and scroll their own content.
+    const qreal dpr = devicePixelRatioF() > 0 ? devicePixelRatioF() : 1.0;
+    const int gpuSafe = qMax(1, int(15000.0 / dpr));
+    int h = wanted;
+    if (wanted > gpuSafe) {
+        const int vp = (m_scrollParent && m_scrollParent->height() > 0)
+                ? m_scrollParent->height() : gpuSafe;
+        h = qMin(vp, gpuSafe);
     }
+
+    setFixedHeight(qMax(h, 1));
+    m_heightLocked = true;
 }
 
 void EmbeddedWebView::handlePageLoadFinished()
 {
     loadColorScheme();
     constrainSize();
-
-    // We've already set it in our constructor, but apparently it isn't enough (Qt 4.8.0 on X11).
-    // Let's do it again here, it works.
-    Qt::ScrollBarPolicy policy = isWindow() ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff;
-    page()->mainFrame()->setScrollBarPolicy(Qt::Horizontal, policy);
-    page()->mainFrame()->setScrollBarPolicy(Qt::Vertical, policy);
-    page()->setLinkDelegationPolicy(QWebPage::DelegateAllLinks);
+    // QWebEnginePage::contentsSizeChanged only fires when the content is taller
+    // than the current viewport, so short messages that fit never emit it and
+    // would stay at their initial (near-zero) height. Poll the size explicitly
+    // once the load has settled; handleContentsSizeChanged() takes this one
+    // measurement and then locks (m_heightLocked), so this cannot loop. A deferred
+    // call gives the render process a moment to publish the final layout size.
+    QTimer::singleShot(0, this, [this]() {
+        if (page())
+            handleContentsSizeChanged(page()->contentsSize());
+    });
 }
+
+void EmbeddedWebView::showEvent(QShowEvent *se)
+{
+    QWebEngineView::showEvent(se);
+    if (isWindow()) {
+        resize(640, 480);
+    } else if (!m_scrollParent) {
+        // Needed so handleContentsSizeChanged knows the viewport height for the
+        // rare over-long message; the width itself is layout-driven.
+        findScrollParent();
+    }
+}
+
+void EmbeddedWebView::addCustomStylesheet(const QString &css)
+{
+    m_customCss = css;
+
+    // Resolve the effective background/foreground for the active colour scheme.
+    // QtWebEngine has no user-stylesheet API, so these end up applied by
+    // prepending a <style> to served HTML (via the scheme handler) and by the
+    // plain-text markup path reading m_bgColor/m_fgColor.
+    QColor bg = palette().color(QPalette::Active, QPalette::Base);
+    QColor fg = palette().color(QPalette::Active, QPalette::Text);
+    bool forced = false;
+
+    switch (m_colorScheme) {
+    case ColorScheme::BlackOnWhite:
+        bg = Qt::white;
+        fg = Qt::black;
+        forced = true; // use !important so the message cannot override it
+        break;
+    case ColorScheme::AdjustedSystem: {
+        // Nudge a light foreground down towards mid-grey on a dark background so
+        // that mail specifying only one of the two colours stays legible.
+        const int v = bg.value();
+        if (v < 96 && fg.value() > 128 + v / 2) {
+            int h, s, vv, a;
+            fg.getHsv(&h, &s, &vv, &a);
+            fg.setHsv(h, s, 128 + v / 2, a);
+        }
+        break;
+    }
+    case ColorScheme::System:
+        break;
+    }
+
+    m_bgColor = bg;
+    m_fgColor = fg;
+
+    // Link colours: on a dark background the browser's default blue links are hard
+    // to read, so derive them from the palette for the theme-following schemes.
+    // For the forced black-on-white scheme use standard link colours on white.
+    QColor link, linkVisited;
+    if (m_colorScheme == ColorScheme::BlackOnWhite) {
+        link = QColor(0x00, 0x00, 0xee);
+        linkVisited = QColor(0x55, 0x1a, 0x8b);
+    } else {
+        link = palette().color(QPalette::Active, QPalette::Link);
+        linkVisited = palette().color(QPalette::Active, QPalette::LinkVisited);
+    }
+
+    if (m_schemeHandler) {
+        const QString imp = forced ? QStringLiteral(" !important") : QString();
+        QString rules = QStringLiteral("body { background-color: %1%3; color: %2%3; }\n")
+                            .arg(bg.name(), fg.name(), imp);
+        rules += QStringLiteral("a:link { color: %1%3; }\na:visited { color: %2%3; }\n")
+                     .arg(link.name(), linkVisited.name(), imp);
+        rules += m_customCss;
+        m_schemeHandler->setBodyStyle(rules);
+    }
+
+    if (page())
+        page()->setBackgroundColor(bg);
+}
+
+ErrorCheckingPage::ErrorCheckingPage(QWebEngineProfile *profile, QObject *parent):
+    QWebEnginePage(profile, parent)
+{
+}
+
+bool ErrorCheckingPage::acceptNavigationRequest(const QUrl &url, NavigationType type, bool isMainFrame)
+{
+    Q_UNUSED(isMainFrame);
+    const QString scheme = url.scheme().toLower();
+
+    if (type == QWebEnginePage::NavigationTypeLinkClicked) {
+        // A user-initiated link click: open external links in the desktop browser,
+        // never navigate this embedded view.
+        if (scheme == QLatin1String("http") || scheme == QLatin1String("https")) {
+            QDesktopServices::openUrl(url);
+        } else if (scheme == QLatin1String("mailto")) {
+            // The mailto: scheme is registered by Gui::MainWindow and handled internally;
+            // even if it wasn't, opening a third-party application in response to a
+            // user-initiated click does not pose a security risk
+            QUrl betterUrl(url);
+            betterUrl.setScheme(scheme);
+            QDesktopServices::openUrl(betterUrl);
+        }
+        return false; // never navigate within the embedded view
+    }
+
+    // Any other navigation is not a user click (the initial document load, a
+    // <meta http-equiv="refresh">, a server/script redirect, a form submit...).
+    // Only allow our own document schemes -- the message itself and its inline
+    // parts. Everything else, in particular http(s), is refused so a message
+    // cannot navigate the view to an external page on its own (which would
+    // otherwise slip through when the user has enabled remote content).
+    return scheme.isEmpty() || scheme == QLatin1String("trojita-imap")
+            || scheme == QLatin1String("cid") || scheme == QLatin1String("data")
+            || scheme == QLatin1String("about");
+}
+
+
+// ---- backend-independent implementation ----
 
 void EmbeddedWebView::changeEvent(QEvent *e)
 {
-    QWebView::changeEvent(e);
+    QWebEngineView::changeEvent(e);
     if (e->type() == QEvent::ParentChange)
         findScrollParent();
 }
@@ -198,7 +371,7 @@ bool EmbeddedWebView::eventFilter(QObject *o, QEvent *e)
             m_autoScrollTimer->stop();
         }
     }
-    return QWebView::eventFilter(o, e);
+    return QWebEngineView::eventFilter(o, e);
 }
 
 void EmbeddedWebView::autoScroll()
@@ -225,7 +398,7 @@ void EmbeddedWebView::mouseMoveEvent(QMouseEvent *e)
         autoScroll();
         m_autoScrollTimer->start();
     }
-    QWebView::mouseMoveEvent(e);
+    QWebEngineView::mouseMoveEvent(e);
 }
 
 void EmbeddedWebView::mouseReleaseEvent(QMouseEvent *e)
@@ -234,61 +407,36 @@ void EmbeddedWebView::mouseReleaseEvent(QMouseEvent *e)
         m_autoScrollPixels = 0;
         m_autoScrollTimer->stop();
     }
-    QWebView::mouseReleaseEvent(e);
+    QWebEngineView::mouseReleaseEvent(e);
 }
 
 void EmbeddedWebView::findScrollParent()
 {
     if (m_scrollParent)
         m_scrollParent->removeEventFilter(this);
-    m_scrollParent = 0;
-    const int frameWidth = 2*style()->pixelMetric(QStyle::PM_DefaultFrameWidth);
-    m_scrollParentPadding = frameWidth;
+    m_scrollParent = nullptr;
+    // Walk up to the QAbstractScrollArea that scrolls our MessageView. The width
+    // is layout-driven (see constrainSize), so we only need the scroll area here
+    // to bound over-long messages (handleContentsSizeChanged) and to react to its
+    // resize events.
     QWidget *runner = this;
-    QMargins margins;
     while (runner) {
-        runner->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
-        margins = runner->contentsMargins();
-        m_scrollParentPadding += margins.left() + margins.right() + frameWidth;
-        if (runner->layout()) {
-            runner->layout()->contentsMargins();
-            m_scrollParentPadding += margins.left() + margins.right();
-        }
         QWidget *p = runner->parentWidget();
         if (p && qobject_cast<MessageView*>(runner) && // is this a MessageView?
             p->objectName() == QLatin1String("qt_scrollarea_viewport") && // in a viewport?
             qobject_cast<QAbstractScrollArea*>(p->parentWidget())) { // that is used?
-            margins = p->contentsMargins();
-            m_scrollParentPadding += margins.left() + margins.right() + frameWidth;
-            if (p->layout()) {
-                margins = p->layout()->contentsMargins();
-                m_scrollParentPadding += margins.left() + margins.right();
-            }
             m_scrollParent = p->parentWidget();
             break; // then we have our actual message view
         }
         runner = p;
     }
-    m_scrollParentPadding += style()->pixelMetric(QStyle::PM_ScrollBarExtent, 0, m_scrollParent);
     if (m_scrollParent)
         m_scrollParent->installEventFilter(this);
 }
 
-void EmbeddedWebView::showEvent(QShowEvent *se)
-{
-    QWebView::showEvent(se);
-    Qt::ScrollBarPolicy policy = isWindow() ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff;
-    page()->mainFrame()->setScrollBarPolicy(Qt::Horizontal, Qt::ScrollBarAsNeeded);
-    page()->mainFrame()->setScrollBarPolicy(Qt::Vertical, policy);
-    if (isWindow()) {
-        resize(640,480);
-    } else if (!m_scrollParent) // it would be much easier if the parents were just passed with the constructor ;-)
-        findScrollParent();
-}
-
 QSize EmbeddedWebView::sizeHint() const
 {
-    return QSize(32,32); // QWebView returns 800x600 what will lead to too wide pages for our implementation
+    return QSize(32,32); // the web view returns 800x600 what will lead to too wide pages for our implementation
 }
 
 QWidget *EmbeddedWebView::scrollParent() const
@@ -299,60 +447,28 @@ QWidget *EmbeddedWebView::scrollParent() const
 void EmbeddedWebView::setStaticWidth(int staticWidth)
 {
     m_staticWidth = staticWidth;
+    // Large plain-text parts are rendered in a fixed monospace column (see
+    // SimplePartWidget): pin the view to that width instead of letting it stretch
+    // to the layout, so huge text is laid out to a stable width rather than
+    // reflowed to the window on every resize, and the enclosing scroll area
+    // scrolls horizontally instead. The
+    // normal (dynamic) case keeps the Expanding, layout-driven width that avoids
+    // the horizontal-scrollbar oscillation. Static-width views are also exempted
+    // from the resize-driven constrainSize() in eventFilter(), so pinning the
+    // width here cannot start an oscillation.
+    if (m_staticWidth > 0) {
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+        setFixedWidth(m_staticWidth);
+    } else {
+        setMaximumWidth(QWIDGETSIZE_MAX);
+        setMinimumWidth(0);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
 }
 
 int EmbeddedWebView::staticWidth() const
 {
     return m_staticWidth;
-}
-
-ErrorCheckingPage::ErrorCheckingPage(QObject *parent): QWebPage(parent)
-{
-}
-
-bool ErrorCheckingPage::supportsExtension(Extension extension) const
-{
-    if (extension == ErrorPageExtension)
-        return true;
-    else
-        return false;
-}
-
-bool ErrorCheckingPage::extension(Extension extension, const ExtensionOption *option, ExtensionReturn *output)
-{
-    if (extension != ErrorPageExtension)
-        return false;
-
-    const ErrorPageExtensionOption *input = static_cast<const ErrorPageExtensionOption *>(option);
-    ErrorPageExtensionReturn *res = static_cast<ErrorPageExtensionReturn *>(output);
-    if (input && res) {
-        if (input->url.scheme() == QLatin1String("trojita-imap")) {
-            QString emblem;
-            if (input->domain == QtNetwork) {
-                switch (input->error) {
-                case QNetworkReply::TimeoutError:
-                    emblem = QStringLiteral("network-disconnect");
-                    break;
-                case QNetworkReply::ContentNotFoundError:
-                    emblem = QStringLiteral("emblem-error");
-                    break;
-                case QNetworkReply::UnknownProxyError:
-                    emblem = QStringLiteral("emblem-error");
-                    break;
-                }
-            }
-            if (!emblem.isNull()) {
-                res->content = QStringLiteral(
-                            "<img src=\"%2\" style=\"vertical-align: middle\"/>"
-                            "<span style=\"font-family: sans-serif; color: gray; margin-left: 0.5em\">%1</span>")
-                        .arg(input->errorString, Util::resizedImageAsDataUrl(QStringLiteral(":/icons/%1.svg").arg(emblem), 32)).toUtf8();
-                return true;
-            }
-        }
-        res->content = input->errorString.toUtf8();
-        res->contentType = QStringLiteral("text/plain");
-    }
-    return true;
 }
 
 std::map<EmbeddedWebView::ColorScheme, QString> EmbeddedWebView::supportedColorSchemes()
@@ -371,11 +487,13 @@ void EmbeddedWebView::setColorScheme(const ColorScheme colorScheme)
 }
 
 /**
- * @brief EmbeddedWebView::loadtColorScheme loads and applies a color scheme setting from the profile config.
+ * @brief EmbeddedWebView::loadColorScheme loads and applies a color scheme setting from the profile config.
  */
 void EmbeddedWebView::loadColorScheme()
 {
-    ColorScheme schemeId = m_settings->value(Common::SettingsNames::msgViewColorScheme,  QVariant::fromValue(ColorScheme::System)).value<ColorScheme>();
+    ColorScheme schemeId = m_settings
+            ? m_settings->value(Common::SettingsNames::msgViewColorScheme, QVariant::fromValue(ColorScheme::System)).value<ColorScheme>()
+            : ColorScheme::System;
     setColorScheme(schemeId);
 }
 
@@ -384,52 +502,16 @@ void EmbeddedWebView::loadColorScheme()
  */
 void EmbeddedWebView::changeColorScheme(const ColorScheme colorScheme)
 {
-    m_settings->setValue(Common::SettingsNames::msgViewColorScheme, QVariant::fromValue(colorScheme).toInt());
+    if (m_settings)
+        m_settings->setValue(Common::SettingsNames::msgViewColorScheme, QVariant::fromValue(colorScheme).toInt());
     setColorScheme(colorScheme);
-}
-
-void EmbeddedWebView::addCustomStylesheet(const QString &css)
-{
-    m_customCss = css;
-
-    QWebSettings *s = settings();
-    QString bgName, fgName;
-    QColor bg = palette().color(QPalette::Active, QPalette::Base),
-           fg = palette().color(QPalette::Active, QPalette::Text);
-
-    switch (m_colorScheme) {
-    case ColorScheme::BlackOnWhite:
-        bgName = QStringLiteral("white !important");
-        fgName = QStringLiteral("black !important");
-        break;
-    case ColorScheme::AdjustedSystem:
-    {
-        // This is HTML, and the authors of that markup are free to specify only the background colors, or only the foreground colors.
-        // No matter what we pass from outside, there will always be some color which will result in unreadable text, and we can do
-        // nothing except adding !important everywhere to fix this.
-        // This code attempts to create a color which will try to produce exactly ugly results for both dark-on-bright and
-        // bright-on-dark segments of text. However, it's pure alchemy and only a limited heuristics. If you do not like this, please
-        // submit patches (or talk to the HTML producers, hehehe).
-        const int v = bg.value();
-        if (v < 96 && fg.value() > 128 + v/2) {
-            int h,s,vv,a;
-            fg.getHsv(&h, &s, &vv, &a) ;
-            fg.setHsv(h, s, 128+v/2, a);
-        }
-        bgName = bg.name();
-        fgName = fg.name();
-        break;
-    }
-    case ColorScheme::System:
-        bgName = bg.name();
-        fgName = fg.name();
-        break;
-    }
-
-
-    const QString urlPrefix(QStringLiteral("data:text/css;charset=utf-8;base64,"));
-    const QString myColors(QStringLiteral("body { background-color: %1; color: %2; }\n").arg(bgName, fgName));
-    s->setUserStyleSheetUrl(QString::fromUtf8(urlPrefix.toUtf8() + (myColors + m_customCss).toUtf8().toBase64()));
+    // Re-render so the new scheme takes effect live. Only reload views backed by a
+    // real URL (HTML parts served via the scheme handler, which now injects the
+    // updated <style>). The plain-text path renders via setHtml() and thus has an
+    // empty URL -- reloading it would blank the view -- so it picks up the new
+    // colours the next time the message is opened.
+    if (!url().isEmpty())
+        reload();
 }
 
 }

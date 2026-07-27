@@ -26,8 +26,15 @@
 #include <QFontDatabase>
 #include <QMenu>
 #include <QNetworkReply>
-#include <QWebFrame>
+#include <QNetworkRequest>
+#include <QPointer>
+#include <QTextDocument>
 #include <QWheelEvent>
+
+#include "configure.cmake.h"
+#include <QWebEngineContextMenuRequest>
+#include <QWebEnginePage>
+#include <QWebEngineSettings>
 
 #include "SimplePartWidget.h"
 #include "Common/MetaTypes.h"
@@ -54,9 +61,22 @@ SimplePartWidget::SimplePartWidget(QWidget *parent, Imap::Network::MsgPartNetAcc
     Q_ASSERT(partIndex.isValid());
 
     if (m_messageView) {
-        connect(this, &QWebView::loadStarted, m_messageView, &MessageView::onWebViewLoadStarted);
-        connect(this, &QWebView::loadFinished, m_messageView, &MessageView::onWebViewLoadFinished);
+        connect(this, &EmbeddedWebView::loadStarted, m_messageView, &MessageView::onWebViewLoadStarted);
+        connect(this, &EmbeddedWebView::loadFinished, m_messageView, &MessageView::onWebViewLoadFinished);
     }
+
+    // QtWebEngine cannot return the rendered plain text synchronously, so keep a
+    // cached copy up to date for quoteMe() (used when replying). toPlainText()'s
+    // callback runs asynchronously and may fire after this widget is destroyed
+    // (e.g. the message was switched), so guard it with a QPointer to avoid a
+    // use-after-free when writing m_cachedText.
+    connect(this, &EmbeddedWebView::loadFinished, this, [this](bool) {
+        QPointer<SimplePartWidget> guard(this);
+        page()->toPlainText([guard](const QString &text) {
+            if (guard)
+                guard->m_cachedText = text;
+        });
+    });
 
     QUrl url;
     url.setScheme(QStringLiteral("trojita-imap"));
@@ -64,13 +84,19 @@ SimplePartWidget::SimplePartWidget(QWidget *parent, Imap::Network::MsgPartNetAcc
     url.setPath(partIndex.data(Imap::Mailbox::RolePartPathToPart).toString());
     if (partIndex.data(Imap::Mailbox::RolePartMimeType).toString() == QLatin1String("text/plain")) {
         if (partIndex.data(Imap::Mailbox::RolePartOctets).toULongLong() < 100 * 1024) {
-            connect(this, &QWebView::loadFinished, this, &SimplePartWidget::slotMarkupPlainText);
+            connect(this, &EmbeddedWebView::loadFinished, this, &SimplePartWidget::slotMarkupPlainText);
         } else {
+            // Very large plain-text parts are loaded as a raw text/plain resource
+            // (rather than converted to HTML) to avoid the cost of formatting, and
+            // pinned to a fixed monospace column. Unlike WebKit, QtWebEngine exposes
+            // no user-stylesheet hook and renders text/plain in its own document, so
+            // we cannot restyle it. The old pre{...} rule was injected only into
+            // text/html parts via the profile-shared scheme handler, so it never
+            // reached this part and merely leaked into unrelated HTML parts of the
+            // same message -- hence it is intentionally not applied here.
             QFont font(QFontDatabase::systemFont(QFontDatabase::FixedFont));
             setStaticWidth(QFontMetrics(font).maxWidth()*90);
-            addCustomStylesheet(QStringLiteral("pre{word-wrap:normal !important;white-space:pre !important;}"));
-            QWebSettings *s = settings();
-            s->setFontFamily(QWebSettings::StandardFont, font.family());
+            page()->settings()->setFontFamily(QWebEngineSettings::StandardFont, font.family());
         }
     }
     load(url);
@@ -94,15 +120,20 @@ SimplePartWidget::SimplePartWidget(QWidget *parent, Imap::Network::MsgPartNetAcc
 
     setContextMenuPolicy(Qt::CustomContextMenu);
 
-    // It is actually OK to construct this widget without any connection to a messageView -- this is often used when
-    // displaying message source or message headers. Let's silence the QObject::connect warning.
+    // Historically this widget was also used for showing the message source and the raw headers, and those two
+    // callers passed no messageView. They are plain QPlainTextEdit-based widgets these days, so in practice a
+    // messageView is always available. The null checks are kept defensively; note that the search and download
+    // code paths below dereference m_messageView unconditionally.
     if (m_messageView) {
         connect(this, &QWidget::customContextMenuRequested, m_messageView, &MessageView::partContextMenuRequested);
-        // The targets expect the sender() of the signal to be a SimplePartWidget, not a QWebPage,
-        // which means we have to do this indirection
-        connect(page(), &QWebPage::linkHovered, this, &SimplePartWidget::linkHovered);
+        // The targets expect the sender() of the signal to be a SimplePartWidget, not a QWebEnginePage,
+        // which means we have to do this indirection. QWebEnginePage::linkHovered
+        // carries only the URL; the image download is triggered from the context
+        // menu (see buildContextMenu) instead of a page-level download signal.
+        connect(page(), &QWebEnginePage::linkHovered, this, [this](const QString &url) {
+            emit linkHovered(url, QString(), QString());
+        });
         connect(this, &SimplePartWidget::linkHovered, m_messageView, &MessageView::partLinkHovered);
-        connect(page(), &QWebPage::downloadRequested, this, &SimplePartWidget::slotDownloadImage);
 
         installEventFilter(m_messageView);
     }
@@ -111,7 +142,7 @@ SimplePartWidget::SimplePartWidget(QWidget *parent, Imap::Network::MsgPartNetAcc
 void SimplePartWidget::slotMarkupPlainText()
 {
     // NOTICE "single shot", we get a recursion otherwise!
-    disconnect(this, &QWebView::loadFinished, this, &SimplePartWidget::slotMarkupPlainText);
+    disconnect(this, &EmbeddedWebView::loadFinished, this, &SimplePartWidget::slotMarkupPlainText);
 
     // If there's no data, don't try to "fix it up"
     if (!m_partIndex.isValid() || !m_partIndex.data(Imap::Mailbox::RoleIsFetched).toBool())
@@ -119,10 +150,12 @@ void SimplePartWidget::slotMarkupPlainText()
 
     QPalette palette = QApplication::palette();
 
-    // and finally set the marked up page.
-    page()->mainFrame()->setHtml(UiUtils::htmlizedTextPart(m_partIndex, QFontDatabase::systemFont(QFontDatabase::FixedFont),
-                                                           palette.base().color(), palette.text().color(),
-                                                           palette.link().color(), palette.linkVisited().color()));
+    // Use the active colour scheme's resolved background/foreground (m_bgColor /
+    // m_fgColor, set by addCustomStylesheet) so the plain-text view honours the
+    // System / Adjusted / Black-on-white choice; keep the palette's link colours.
+    setHtml(UiUtils::htmlizedTextPart(m_partIndex, QFontDatabase::systemFont(QFontDatabase::FixedFont),
+                                      m_bgColor, m_fgColor,
+                                      palette.link().color(), palette.linkVisited().color()));
 }
 
 void SimplePartWidget::slotFileNameRequested(QString *fileName)
@@ -135,11 +168,31 @@ void SimplePartWidget::slotFileNameRequested(QString *fileName)
 
 QString SimplePartWidget::quoteMe() const
 {
-    QString selection = selectedText();
-    if (selection.isEmpty())
-        return page()->mainFrame()->toPlainText();
-    else
+    const QString selection = page()->selectedText();
+    if (!selection.isEmpty())
         return selection;
+
+    // m_cachedText is populated asynchronously by page()->toPlainText() once the
+    // view has loaded. Replying/forwarding right after opening a message can beat
+    // that callback, which would otherwise lose the quoted body. Fall back to the
+    // model's already-decoded text so a quote is still produced.
+    if (m_cachedText.isEmpty() && m_partIndex.isValid()
+            && m_partIndex.data(Imap::Mailbox::RoleIsFetched).toBool()) {
+        const QString mimeType = m_partIndex.data(Imap::Mailbox::RolePartMimeType).toString();
+        const QString text = m_partIndex.data(Imap::Mailbox::RolePartUnicodeText).toString();
+        if (mimeType == QLatin1String("text/plain")) {
+            // The decoded text is exactly what would be quoted anyway.
+            return text;
+        } else if (mimeType == QLatin1String("text/html")) {
+            // Strip the markup to plain text, mirroring what page()->toPlainText()
+            // would eventually yield for an HTML-only message.
+            QTextDocument doc;
+            doc.setHtml(text);
+            return doc.toPlainText();
+        }
+    }
+
+    return m_cachedText;
 }
 
 void SimplePartWidget::reloadContents()
@@ -176,13 +229,23 @@ bool SimplePartWidget::searchDialogRequested()
 void SimplePartWidget::buildContextMenu(const QPoint &point, QMenu &menu) const
 {
     menu.addAction(m_findAction);
-    auto a = pageAction(QWebPage::Copy);
+    auto a = pageAction(QWebEnginePage::Copy);
     a->setIcon(UiUtils::loadIcon(QStringLiteral("edit-copy")));
     menu.addAction(a);
-    a = pageAction(QWebPage::SelectAll);
+    a = pageAction(QWebEnginePage::SelectAll);
     a->setIcon(UiUtils::loadIcon(QStringLiteral("edit-select-all")));
     menu.addAction(a);
-    auto linkUrl = page()->mainFrame()->hitTestContent(point).linkUrl();
+
+    // Determine what was clicked. QtWebEngine has no synchronous hit-test; it
+    // exposes the context of the current menu event via lastContextMenuRequest().
+    Q_UNUSED(point);
+    QUrl linkUrl, imageUrl;
+    if (auto *ctx = lastContextMenuRequest()) {
+        linkUrl = ctx->linkUrl();
+        if (ctx->mediaType() == QWebEngineContextMenuRequest::MediaTypeImage)
+            imageUrl = ctx->mediaUrl();
+    }
+
     if (!linkUrl.isEmpty()) {
         menu.addSeparator();
         auto oneMail = Composer::extractOneMailAddress(linkUrl);
@@ -190,7 +253,7 @@ void SimplePartWidget::buildContextMenu(const QPoint &point, QMenu &menu) const
             a = m_copyMail;
             a->setData(oneMail);
         } else {
-            a = pageAction(QWebPage::CopyLinkToClipboard);
+            a = pageAction(QWebEnginePage::CopyLinkToClipboard);
             a->setIcon(UiUtils::loadIcon(QStringLiteral("edit-copy")));
         }
         menu.addAction(a);
@@ -198,10 +261,15 @@ void SimplePartWidget::buildContextMenu(const QPoint &point, QMenu &menu) const
     menu.addSeparator();
     menu.addAction(m_savePart);
     menu.addAction(m_saveMessage);
-    if (!page()->mainFrame()->hitTestContent(point).imageUrl().isEmpty()) {
-        a = pageAction(QWebPage::DownloadImageToDisk);
-        a->setIcon(UiUtils::loadIcon(QStringLiteral("download")));
-        menu.addAction(a);
+    if (!imageUrl.isEmpty()) {
+        // Route through our own downloader (the WebEngine profile download path
+        // is not wired up); reuse the existing image-download slot.
+        auto *dl = new QAction(UiUtils::loadIcon(QStringLiteral("download")), tr("Save Image..."), &menu);
+        const QUrl img = imageUrl;
+        connect(dl, &QAction::triggered, this, [this, img]() {
+            const_cast<SimplePartWidget*>(this)->slotDownloadImage(QNetworkRequest(img));
+        });
+        menu.addAction(dl);
     }
     menu.addSeparator();
     QMenu *colorSchemeMenu = menu.addMenu(UiUtils::loadIcon(QStringLiteral("colorneg")), tr("Color scheme"));

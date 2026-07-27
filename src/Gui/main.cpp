@@ -29,6 +29,12 @@
 #include <QSettings>
 #include <QTextStream>
 
+#include "configure.cmake.h"
+#ifdef TROJITA_HAVE_WEBENGINE
+#include <QWebEngineUrlScheme>
+#include <QWebEngineView>
+#endif
+
 #include "AppVersion/SetCoreApplication.h"
 #include "Common/Application.h"
 #include "Common/MetaTypes.h"
@@ -44,6 +50,33 @@
 int main(int argc, char **argv)
 {
     Common::registerMetaTypes();
+
+#ifdef TROJITA_HAVE_WEBENGINE
+    // Custom URL schemes must be registered before the QApplication is created.
+    // They serve the message's inline MIME parts to the QtWebEngine view and are
+    // flagged so a setHtml()'d (opaque-origin) document may load them as
+    // subresources. External-content policy lives in ExternalContentInterceptor.
+    const auto schemeFlags = QWebEngineUrlScheme::SecureScheme
+            | QWebEngineUrlScheme::LocalAccessAllowed
+            | QWebEngineUrlScheme::CorsEnabled
+            | QWebEngineUrlScheme::ContentSecurityPolicyIgnored;
+    {
+        // cid:<content-id> has no authority component.
+        QWebEngineUrlScheme cid(QByteArrayLiteral("cid"));
+        cid.setSyntax(QWebEngineUrlScheme::Syntax::Path);
+        cid.setFlags(schemeFlags);
+        QWebEngineUrlScheme::registerScheme(cid);
+    }
+    {
+        // trojita-imap://msg/<path> uses an authority ("msg"), so it needs Host
+        // syntax; Path syntax would make such URLs invalid and the load would
+        // fail before the scheme handler is ever consulted.
+        QWebEngineUrlScheme imap(QByteArrayLiteral("trojita-imap"));
+        imap.setSyntax(QWebEngineUrlScheme::Syntax::Host);
+        imap.setFlags(schemeFlags);
+        QWebEngineUrlScheme::registerScheme(imap);
+    }
+#endif
 
     QApplication app(argc, argv);
 
@@ -170,6 +203,23 @@ int main(int argc, char **argv)
     } else {
         win.show();
     }
+
+#ifdef TROJITA_HAVE_WEBENGINE
+    // Pre-warm QtWebEngine at startup. The first time a web view renders, Qt
+    // spins up its GPU/render process and switches the window to a composited
+    // backing, which briefly flashes the whole window. Doing it now (with a 1x1,
+    // click-through view kept alive behind the UI) moves that one-off flash into
+    // application launch instead of the user's first message. The view is a child
+    // of the main window, so it is cleaned up with it.
+    {
+        auto *webEngineWarmup = new QWebEngineView(&win);
+        webEngineWarmup->setAttribute(Qt::WA_TransparentForMouseEvents);
+        webEngineWarmup->resize(1, 1);
+        webEngineWarmup->lower();
+        webEngineWarmup->show();
+        webEngineWarmup->setHtml(QString());
+    }
+#endif
 
     if (showAddressbookWindow)
         win.invokeContactEditor();

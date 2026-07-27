@@ -27,7 +27,7 @@
 #include "configure.cmake.h"
 #include "UiUtils/PlainTextFormatter.h"
 
-class QWebView;
+class QWebEngineView;
 
 /** @short Tests for HTML prettification of plaintext content */
 class HtmlFormattingTest : public QObject
@@ -56,6 +56,11 @@ private slots:
     void testSignatures_data();
 };
 
+/** @short Render a plaintext mail through QtWebEngine and copy the result back out as plain text
+
+The point of this is to check the whole plaintext -> HTML -> "what the user actually sees and pastes
+elsewhere" roundtrip, including the CSS-driven collapsing of long quotations.
+*/
 class WebRenderingTester: public QObject
 {
     Q_OBJECT
@@ -70,12 +75,8 @@ public:
     ~WebRenderingTester() override;
     QString asPlainText(const QString &input, const UiUtils::FlowedFormat format,
                         const CollapsingFlags collapsing=RenderDefaultCollapsing);
-public slots:
-    void doDelayedLoad();
 private:
-    QWebView *m_web;
-    QEventLoop *m_loop;
-    QString sourceData;
+    QWebEngineView *m_web;
 };
 
 #endif

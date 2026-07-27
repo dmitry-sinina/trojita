@@ -23,10 +23,11 @@
 
 #include "MessageSourceWidget.h"
 #include <QAction>
+#include <QFontDatabase>
 #include <QModelIndex>
+#include <QPlainTextEdit>
 #include <QVBoxLayout>
-#include <QWebView>
-#include "Gui/FindBar.h"
+#include "Gui/PlainTextFindBar.h"
 #include "Gui/Spinner.h"
 #include "Imap/Model/FullMessageCombiner.h"
 #include "UiUtils/IconLoader.h"
@@ -36,14 +37,16 @@ namespace Gui
 
 MessageSourceWidget::MessageSourceWidget(QWidget *parent, const QModelIndex &messageIndex)
     : QWidget(parent)
-    , FindBarMixin(this)
     , m_combiner(nullptr)
     , m_loadingSpinner(nullptr)
-    , m_widget(new QWebView(this))
+    , m_widget(new QPlainTextEdit(this))
 {
     setWindowIcon(UiUtils::loadIcon(QStringLiteral("text-x-hex")));
     Q_ASSERT(messageIndex.isValid());
-    m_widget->page()->setNetworkAccessManager(0);
+
+    m_widget->setReadOnly(true);
+    m_widget->setLineWrapMode(QPlainTextEdit::NoWrap);
+    m_widget->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 
     m_loadingSpinner = new Spinner(this);
     m_loadingSpinner->setText(tr("Fetching\nMessage"));
@@ -55,30 +58,34 @@ MessageSourceWidget::MessageSourceWidget(QWidget *parent, const QModelIndex &mes
     connect(m_combiner, &Imap::Mailbox::FullMessageCombiner::failed, this, &MessageSourceWidget::slotError);
     m_combiner->load();
 
+    auto findBar = new PlainTextFindBar(m_widget, this);
     auto find = new QAction(UiUtils::loadIcon(QStringLiteral("edit-find")), tr("Search..."), this);
     find->setShortcut(tr("Ctrl+F"));
-    connect(find, &QAction::triggered, this, [this]() {
-        searchRequestedBy(m_widget);
-    });
+    connect(find, &QAction::triggered, findBar, &PlainTextFindBar::activate);
     addAction(find);
 
     auto layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(m_widget, 1);
-    layout->addWidget(m_findBar);
+    layout->addWidget(findBar);
     setLayout(layout);
+
+    resize(800, 600);
 }
 
 void MessageSourceWidget::slotCompleted()
 {
     m_loadingSpinner->stop();
-    m_widget->setContent(m_combiner->data(), QStringLiteral("text/plain"));
+    // The raw RFC822 source is arbitrary bytes, not necessarily valid UTF-8.
+    // Decode losslessly as Latin-1 (byte -> code point) so 8-bit / binary content
+    // is shown verbatim rather than being mangled into U+FFFD replacements.
+    m_widget->setPlainText(QString::fromLatin1(m_combiner->data()));
 }
 
 void MessageSourceWidget::slotError(const QString &message)
 {
     m_loadingSpinner->stop();
-    m_widget->setContent(message.toUtf8(), QStringLiteral("text/plain; charset=utf-8"));
+    m_widget->setPlainText(message);
 }
 
 }

@@ -23,12 +23,13 @@
 #include "test_Html_formatting.h"
 
 #include <QtTest>
-#include <QAction>
 #include <QTextDocument>
 
-#ifdef TROJITA_HAVE_WEBKIT
-#include <QWebFrame>
-#include <QWebView>
+#ifdef TROJITA_HAVE_WEBENGINE
+#include <QEventLoop>
+#include <QTimer>
+#include <QWebEnginePage>
+#include <QWebEngineView>
 #endif
 
 #include "Composer/Recipients.h"
@@ -38,7 +39,7 @@
 
 #if defined(__has_feature)
 #  if  __has_feature(address_sanitizer)
-#    define SKIP_WEBKIT_TESTS
+#    define SKIP_WEBENGINE_TESTS
 #  endif
 #endif
 
@@ -237,28 +238,31 @@ void HtmlFormattingTest::testPlainTextFormattingViaHtml_data()
                               "<span class=\"markup\">*</span></b><span class=\"markup\">/</span></i>");
 }
 
+
 WebRenderingTester::WebRenderingTester()
 {
-#ifdef TROJITA_HAVE_WEBKIT
-    m_web = new QWebView(0);
-    m_loop = new QEventLoop(this);
-    connect(m_web, &QWebView::loadFinished, m_loop, &QEventLoop::quit);
+#ifdef TROJITA_HAVE_WEBENGINE
+    m_web = new QWebEngineView();
+    // QtWebEngine lays the document out even when the view is never shown, but only if the viewport has a
+    // sane size -- a zero-sized one would collapse everything and break the "display: none" checks below.
+    m_web->resize(1024, 768);
+#else
+    m_web = nullptr;
 #endif
 }
 
 WebRenderingTester::~WebRenderingTester()
 {
-#ifdef TROJITA_HAVE_WEBKIT
     delete m_web;
-#endif
 }
 
 QString WebRenderingTester::asPlainText(const QString &input, const UiUtils::FlowedFormat format,
                                         const CollapsingFlags collapsing)
 {
-#ifdef TROJITA_HAVE_WEBKIT
+#ifdef TROJITA_HAVE_WEBENGINE
 
-    // FIXME: bad pasted thing!
+    // FIXME: this duplicates the stylesheet from UiUtils::htmlizedTextPart. That one needs a QModelIndex and a
+    // palette, so it cannot be reused as-is; keep the two in sync when changing the quote collapsing markup.
     static const QString stylesheet = QStringLiteral(
         "pre{word-wrap: break-word; white-space: pre-wrap;}"
         ".quotemarks{color:transparent;font-size:0px;}"
@@ -271,29 +275,59 @@ QString WebRenderingTester::asPlainText(const QString &input, const UiUtils::Flo
         "input:checked ~ span.full {display: none}"
         "input:checked ~ span.short {display: block}"
         "label {border: 1px solid #333333; border-radius: 5px; padding: 0px 4px 0px 4px; margin-left: 8px; white-space: nowrap}"
-        "span.full > blockquote > label:before {content: \"\u25b4\"}"
-        "span.short > blockquote > label:after {content: \" \u25be\"}"
+        "span.full > blockquote > label:before {content: \"▴\"}"
+        "span.short > blockquote > label:after {content: \" ▾\"}"
         "span.shortquote > blockquote > label {display: none}"
     );
     static const QString htmlHeader(QStringLiteral("<html><head><style type=\"text/css\"><!--") + stylesheet + QLatin1String("--></style></head><body><pre>"));
     static const QString htmlFooter(QStringLiteral("\n</pre></body></html>"));
 
-    sourceData = htmlHeader + UiUtils::plainTextToHtml(input, format) + htmlFooter;
+    QString sourceData = htmlHeader + UiUtils::plainTextToHtml(input, format) + htmlFooter;
     if (collapsing == RenderExpandEverythingCollapsed)
         sourceData = sourceData.replace(QStringLiteral(" checked=\"checked\""), QString());
-    QTimer::singleShot(0, this, SLOT(doDelayedLoad()));
-    m_loop->exec();
-    m_web->page()->action(QWebPage::SelectAll)->trigger();
-    return m_web->page()->selectedText();
-#else
-    return QString();
-#endif
-}
 
-void WebRenderingTester::doDelayedLoad()
-{
-#ifdef TROJITA_HAVE_WEBKIT
-    m_web->page()->mainFrame()->setHtml(sourceData);
+    {
+        QEventLoop loop;
+        bool ok = false;
+        QMetaObject::Connection c = connect(m_web, &QWebEngineView::loadFinished, &loop,
+                                            [&loop, &ok](bool success) { ok = success; loop.quit(); });
+        QTimer::singleShot(30000, &loop, &QEventLoop::quit);
+        m_web->setHtml(sourceData);
+        loop.exec();
+        disconnect(c);
+        if (!ok)
+            return QString();
+    }
+
+    // QtWebEngine has no synchronous counterpart of QWebPage::selectedText(), and triggering the SelectAll
+    // action only produces a selection once the view has actually been realized on screen, which does not
+    // happen in a headless test run. Select the document through the DOM instead and ask the renderer for the
+    // resulting string -- that is the very same code path a real Ctrl+A, Ctrl+C goes through, so it honors
+    // "display: none" on the collapsed quotes and skips the generated ::before / ::after content.
+    static const QString selectAllAndCopy = QStringLiteral(
+        "(function() {"
+        "    var range = document.createRange();"
+        "    range.selectNodeContents(document.body);"
+        "    var selection = window.getSelection();"
+        "    selection.removeAllRanges();"
+        "    selection.addRange(range);"
+        "    return selection.toString();"
+        "})()");
+
+    QEventLoop loop;
+    QString result;
+    m_web->page()->runJavaScript(selectAllAndCopy, [&loop, &result](const QVariant &value) {
+        result = value.toString();
+        loop.quit();
+    });
+    QTimer::singleShot(30000, &loop, &QEventLoop::quit);
+    loop.exec();
+    return result;
+#else
+    Q_UNUSED(input);
+    Q_UNUSED(format);
+    Q_UNUSED(collapsing);
+    return QString();
 #endif
 }
 
@@ -313,6 +347,7 @@ void WebRenderingTester::doDelayedLoad()
     } \
 }
 
+/** @short Check the plaintext which one gets by selecting the rendered message and copying it out */
 void HtmlFormattingTest::testPlainTextFormattingViaPaste()
 {
     QFETCH(QString, source);
@@ -326,9 +361,9 @@ void HtmlFormattingTest::testPlainTextFormattingViaPaste()
     if (expandedFlowed.isEmpty())
         expandedFlowed = formattedFlowed;
 
-#ifdef TROJITA_HAVE_WEBKIT
-#ifdef SKIP_WEBKIT_TESTS
-    QSKIP("ASAN build -- QtWebKit is known to be broken, skipping");
+#ifdef TROJITA_HAVE_WEBENGINE
+#ifdef SKIP_WEBENGINE_TESTS
+    QSKIP("ASAN build -- QtWebEngine is known to be broken, skipping");
 #else
     {
         WebRenderingTester tester;
@@ -353,7 +388,7 @@ void HtmlFormattingTest::testPlainTextFormattingViaPaste()
 
 void HtmlFormattingTest::testPlainTextFormattingViaPaste_data()
 {
-#ifdef TROJITA_HAVE_WEBKIT
+#ifdef TROJITA_HAVE_WEBENGINE
 
     QTest::addColumn<QString>("source");
     QTest::addColumn<QString>("formattedFlowed");
@@ -382,14 +417,17 @@ void HtmlFormattingTest::testPlainTextFormattingViaPaste_data()
             << QStringLiteral()
             << QStringLiteral("Zero.\n> One\n>> Two\n>>>> Four-0\n>>>> Four-1\n>>>> Four-2\n>>>> Four-3\n>>> Three\nZeroB");
 
+    // When the message ends with a quotation, i.e. with a block-level element, the selection which Chromium
+    // hands out is terminated by a newline. QtWebKit used to omit that trailing newline, so the expectations
+    // of the rows below differ from the historical WebKit ones by exactly that one character.
     QTest::newRow("quoted-no-spacing")
             << QStringLiteral("> foo\nbar\n> baz")
-            << QStringLiteral("> foo\nbar\n> baz")
+            << QStringLiteral("> foo\nbar\n> baz\n")
             << QStringLiteral() << QStringLiteral();
 
     QTest::newRow("bottom-quoting")
             << QStringLiteral("Foo bar.\n> blesmrt\n>> 333")
-            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n")
             << QStringLiteral()
             << QStringLiteral();
 
@@ -401,9 +439,9 @@ void HtmlFormattingTest::testPlainTextFormattingViaPaste_data()
 
     QTest::newRow("different-quote-levels-not-flowed-together")
             << QStringLiteral("Foo bar. \n> blesmrt \n>> 333")
-            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333")
-            << QStringLiteral("Foo bar. \n> blesmrt \n>> 333")
-            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333");
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n")
+            << QStringLiteral("Foo bar. \n> blesmrt \n>> 333\n")
+            << QStringLiteral("Foo bar.\n> blesmrt\n>> 333\n");
 
     QTest::newRow("different-quote-levels-not-flowed-together-toobig")
             << QStringLiteral("Foo bar. \n> blesmrt \n>> 333\n>> 666\n>> 666-2\n>> 666-3\n>> 666-4")
@@ -551,9 +589,9 @@ void HtmlFormattingTest::testPlainTextFormattingViaPaste_data()
 
     QTest::newRow("blanks-in-different-levels")
             << QStringLiteral("Yesterday: \n>> Test2A. \n>>\n>> Test2B \n>>\nTest0. \n> Test1A. \n> \n>Test 1B. ")
-            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.")
-            << QStringLiteral("Yesterday: \n>> Test2A. \n>> \n>> Test2B \n>> \nTest0. \n> Test1A. \n> \n> Test 1B. ")
-            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.");
+            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.\n")
+            << QStringLiteral("Yesterday: \n>> Test2A. \n>> \n>> Test2B \n>> \nTest0. \n> Test1A. \n> \n> Test 1B. \n")
+            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.\n");
 
     QTest::newRow("kmail-spaces-in-quotes")
             << QStringLiteral("On Wednesday 12 of November 2014 06:54:53 John Layt wrote:\r\n"
@@ -608,7 +646,7 @@ void HtmlFormattingTest::testPlainTextFormattingViaPaste_data()
                        "\n"
                        "CC'd Michael directly in case he missed the emails between all the jenkins spam. I'd like to have this sorted out soon too  :)\n");
 #else
-    QSKIP("Test requires Qt Webkit");
+    QSKIP("Test requires Qt WebEngine");
 #endif
 }
 
@@ -618,9 +656,9 @@ void HtmlFormattingTest::testPlainTextFormattingViaPasteDelSp()
     QFETCH(QString, expandedFlowed);
     QFETCH(QString, expandedFlowedDelSp);
 
-#ifdef TROJITA_HAVE_WEBKIT
-#ifdef SKIP_WEBKIT_TESTS
-    QSKIP("ASAN build -- QtWebKit is known to be broken, skipping");
+#ifdef TROJITA_HAVE_WEBENGINE
+#ifdef SKIP_WEBENGINE_TESTS
+    QSKIP("ASAN build -- QtWebEngine is known to be broken, skipping");
 #else
     {
         WebRenderingTester tester;
@@ -639,7 +677,7 @@ void HtmlFormattingTest::testPlainTextFormattingViaPasteDelSp()
 
 void HtmlFormattingTest::testPlainTextFormattingViaPasteDelSp_data()
 {
-#ifdef TROJITA_HAVE_WEBKIT
+#ifdef TROJITA_HAVE_WEBENGINE
     QTest::addColumn<QString>("source");
     QTest::addColumn<QString>("expandedFlowed");
     QTest::addColumn<QString>("expandedFlowedDelSp");
@@ -671,12 +709,13 @@ void HtmlFormattingTest::testPlainTextFormattingViaPasteDelSp_data()
             << QStringLiteral("> First para. \n> \n> Second para.\n> \n> \n> Third para.\n")
             << QStringLiteral("> First para.\n> \n> Second para.\n> \n> \n> Third para.\n");
 
+    // ...and the trailing newline after the final quotation, see testPlainTextFormattingViaPaste_data()
     QTest::newRow("blanks-in-different-levels")
             << QStringLiteral("Yesterday: \n>> Test2A. \n>>\n>> Test2B \n>>\nTest0. \n> Test1A. \n> \n>Test 1B. ")
-            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.")
-            << QStringLiteral("Yesterday:\n>> Test2A.\n>> \n>> Test2B\n>> \nTest0.\n> Test1A.\n> \n> Test 1B.");
+            << QStringLiteral("Yesterday:\n>> Test2A. \n>> \n>> Test2B \n>> \nTest0.\n> Test1A. \n> \n> Test 1B.\n")
+            << QStringLiteral("Yesterday:\n>> Test2A.\n>> \n>> Test2B\n>> \nTest0.\n> Test1A.\n> \n> Test 1B.\n");
 #else
-    QSKIP("Test requires Qt Webkit");
+    QSKIP("Test requires Qt WebEngine");
 #endif
 }
 

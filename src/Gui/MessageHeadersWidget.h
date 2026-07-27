@@ -23,24 +23,30 @@
 #ifndef GUI_MESSAGEHEADERSWIDGET_H
 #define GUI_MESSAGEHEADERSWIDGET_H
 
+#include <QPersistentModelIndex>
 #include <QWidget>
-#include "Gui/FindBarMixin.h"
 
 class QModelIndex;
-class QWebView;
+class QPlainTextEdit;
 
 namespace Gui {
 
-class SimplePartWidget;
+/** @short Show the raw RFC822 headers of a message
 
-class MessageHeadersWidget : public QWidget, private FindBarMixin
+Headers are plain text, so they are displayed with a plain QPlainTextEdit rather
+than a web engine.
+*/
+class MessageHeadersWidget : public QWidget
 {
     Q_OBJECT
 public:
     MessageHeadersWidget(QWidget *parent, const QModelIndex& messageIndex);
 
 private:
-    QWebView *m_widget;
+    void updateText();
+
+    QPlainTextEdit *m_widget;
+    QPersistentModelIndex m_headerPart;
 };
 
 }

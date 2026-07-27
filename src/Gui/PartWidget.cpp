@@ -80,6 +80,12 @@ MultipartAlternativeWidget::MultipartAlternativeWidget(QWidget *parent,
     QTabWidget(parent)
 {
     setContentsMargins(0,0,0,0);
+    // Document mode drops the frame QTabWidget draws around the content pane, so
+    // the tabbed body lines up with a non-tabbed one. Expanding policy lets the
+    // widget fill the available width (the message layout aligns the body to fill
+    // rather than to its size hint in the WebEngine build).
+    setDocumentMode(true);
+    setSizePolicy(QSizePolicy::Expanding, sizePolicy().verticalPolicy());
 
     const bool plaintextIsPreferred = options & UiUtils::PART_PREFER_PLAINTEXT_OVER_HTML;
 

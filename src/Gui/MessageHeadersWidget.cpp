@@ -21,11 +21,13 @@
 */
 
 #include "Gui/MessageHeadersWidget.h"
+#include <QAbstractItemModel>
 #include <QAction>
+#include <QFontDatabase>
 #include <QModelIndex>
+#include <QPlainTextEdit>
 #include <QVBoxLayout>
-#include <QWebView>
-#include "Gui/FindBar.h"
+#include "Gui/PlainTextFindBar.h"
 #include "Imap/Model/ItemRoles.h"
 #include "Imap/Model/MailboxTree.h"
 #include "Imap/Network/MsgPartNetAccessManager.h"
@@ -35,9 +37,7 @@ namespace Gui {
 
 MessageHeadersWidget::MessageHeadersWidget(QWidget *parent, const QModelIndex &messageIndex)
     : QWidget(parent)
-    , FindBarMixin(this)
-    , m_widget(new QWebView(this))
-
+    , m_widget(new QPlainTextEdit(this))
 {
     setWindowIcon(UiUtils::loadIcon(QStringLiteral("text-x-hex")));
     //: Translators: %1 is the UID of a message (a number) and %2 is the name of a mailbox.
@@ -47,23 +47,68 @@ MessageHeadersWidget::MessageHeadersWidget(QWidget *parent, const QModelIndex &m
                        ));
     Q_ASSERT(messageIndex.isValid());
 
-    auto netAccess = new Imap::Network::MsgPartNetAccessManager(this);
-    netAccess->setModelMessage(messageIndex);
-    m_widget->page()->setNetworkAccessManager(netAccess);
-    m_widget->setUrl(QUrl(QStringLiteral("trojita-imap://msg/HEADER")));
+    m_widget->setReadOnly(true);
+    m_widget->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 
+    // The raw headers are just the HEADER part of the message. Resolve it and
+    // wait (if necessary) for its contents to be fetched, then show the text.
+    m_headerPart = Imap::Network::MsgPartNetAccessManager::pathToPart(messageIndex, QByteArrayLiteral("/HEADER"));
+    if (m_headerPart.isValid()) {
+        connect(m_headerPart.model(), &QAbstractItemModel::dataChanged, this,
+                [this](const QModelIndex &topLeft, const QModelIndex &bottomRight) {
+                    // dataChanged() may cover a range of indexes, so check whether
+                    // m_headerPart lies within [topLeft, bottomRight] rather than
+                    // only reacting to an exact topLeft match -- otherwise the
+                    // window can stay stuck on "Loading..." after the data arrives.
+                    if (m_headerPart.isValid()
+                            && topLeft.model() == m_headerPart.model()
+                            && topLeft.parent() == m_headerPart.parent()
+                            && topLeft.row() <= m_headerPart.row() && m_headerPart.row() <= bottomRight.row()
+                            && topLeft.column() <= m_headerPart.column() && m_headerPart.column() <= bottomRight.column())
+                        updateText();
+                });
+        m_headerPart.data(Imap::Mailbox::RolePartData); // trigger the fetch
+    }
+    // Always update once, even when the HEADER part could not be resolved, so the
+    // window shows an explicit "not available" message (updateText() handles the
+    // invalid case) instead of staying blank.
+    updateText();
+
+    auto findBar = new PlainTextFindBar(m_widget, this);
     auto find = new QAction(UiUtils::loadIcon(QStringLiteral("edit-find")), tr("Search..."), this);
     find->setShortcut(tr("Ctrl+F"));
-    connect(find, &QAction::triggered, this, [this]() {
-        searchRequestedBy(m_widget);
-    });
+    connect(find, &QAction::triggered, findBar, &PlainTextFindBar::activate);
     addAction(find);
 
     auto layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(m_widget, 1);
-    layout->addWidget(m_findBar);
+    layout->addWidget(findBar);
     setLayout(layout);
+
+    resize(600, 500);
+}
+
+void MessageHeadersWidget::updateText()
+{
+    if (!m_headerPart.isValid()) {
+        m_widget->setPlainText(tr("Message headers are not available."));
+        return;
+    }
+    if (m_headerPart.data(Imap::Mailbox::RoleIsUnavailable).toBool()) {
+        m_widget->setPlainText(m_headerPart.data(Imap::Mailbox::RoleIsNetworkOffline).toBool()
+                                   ? tr("Message headers are not available offline.")
+                                   : tr("Message headers could not be downloaded."));
+        return;
+    }
+    if (!m_headerPart.data(Imap::Mailbox::RoleIsFetched).toBool()) {
+        // Give the user feedback instead of a blank window while the fetch runs.
+        m_widget->setPlainText(tr("Loading..."));
+        return;
+    }
+    // Raw header bytes are not guaranteed to be UTF-8; decode losslessly as
+    // Latin-1 (byte -> code point) so non-UTF-8 octets are shown verbatim.
+    m_widget->setPlainText(QString::fromLatin1(m_headerPart.data(Imap::Mailbox::RolePartData).toByteArray()));
 }
 
 }

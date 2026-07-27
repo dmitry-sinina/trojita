@@ -1,4 +1,4 @@
-/* Copyright (C) 2006 - 2014 Jan Kundrát <jkt@flaska.net>
+/* Copyright (C) 2026 Dmytro Sinina <dmitry.s@yeti-switch.org>
 
    This file is part of the Trojita Qt IMAP e-mail client,
    http://trojita.flaska.net/
@@ -19,25 +19,12 @@
    You should have received a copy of the GNU General Public License
    along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
-#ifndef GUI_USERAGENT_WEBPAGE_H
-#define GUI_USERAGENT_WEBPAGE_H
+#ifndef GUI_WEBVIEWTYPE_H
+#define GUI_WEBVIEWTYPE_H
 
-#include <QWebPage>
+// An alias for the concrete web-view widget type, kept so that code holding a
+// pointer to "the web view" reads uniformly.
+class QWebEngineView;
+using TrojitaWebView = QWebEngineView;
 
-namespace Gui
-{
-
-
-/** @short QWebPage which sends proper User-Agent headers */
-class UserAgentWebPage: public QWebPage
-{
-    Q_OBJECT
-public:
-    explicit UserAgentWebPage(QWidget *parent);
-protected:
-    virtual QString userAgentForUrl(const QUrl &url) const;
-};
-
-}
-
-#endif // GUI_USERAGENT_WEBPAGE_H
+#endif // GUI_WEBVIEWTYPE_H

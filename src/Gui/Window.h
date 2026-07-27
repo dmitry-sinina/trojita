@@ -270,7 +270,7 @@ private:
     QTreeView *mailMimeTree;
     QDockWidget *mailMimeDock;
 
-#ifdef TROJITA_HAVE_WEBKIT
+#ifdef TROJITA_HAVE_MSGVIEW
     CompleteMessageWidget *m_messageWidget;
 #else
     QLabel *m_messageWidget;

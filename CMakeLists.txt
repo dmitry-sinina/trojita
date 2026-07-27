@@ -49,7 +49,7 @@ trojita_option(WITH_SHARED_PLUGINS "Enable shared dynamic plugins" ON)
 trojita_option(BUILD_TESTING "Build tests" ON)
 trojita_option(WITH_MIMETIC "Build with client-side MIME parsing" AUTO)
 trojita_option(WITH_GPGMEPP "Use GpgME's native C++ bindings" AUTO)
-trojita_option(WITH_WEBKIT "Build with support for viewing mails" ON)
+trojita_option(WITH_WEBENGINE "Build with Qt WebEngine for viewing mails" ON)
 
 if(WIN32)
     trojita_option(WITH_NSIS "Build Windows NSIS installer" AUTO "WITH_DESKTOP")
@@ -78,7 +78,7 @@ find_package(KF6 REQUIRED
         ItemModels
 )
 
-trojita_find_package(Qt6WebKitWidgets "" "" "Qt6 WebKit" "Required for displaying mail contents" WITH_WEBKIT)
+trojita_find_package(Qt6WebEngineWidgets "" "" "Qt6 WebEngine" "Required for displaying mail contents" WITH_WEBENGINE)
 trojita_find_package(KPim6AkonadiContactCore "" "" "" "Required for building Akonadi address book plugin")
 trojita_plugin_option(WITH_AKONADIADDRESSBOOK_PLUGIN "Build AkonadiAddressbook plugin" KPim6AkonadiContactCore_FOUND)
 
@@ -231,12 +231,16 @@ else()
     message(STATUS "Disabling COMPRESS=DEFLATE, zlib is not available")
 endif()
 
-if (WITH_WEBKIT)
-    set(TROJITA_HAVE_WEBKIT True)
-    message(STATUS "Support for viewing mails is enabled")
+if (WITH_WEBENGINE)
+    set(TROJITA_HAVE_WEBENGINE True)
+    # Backend-neutral flag: true when the mail viewer is compiled in. Source code
+    # gates the message viewer UI on this.
+    set(TROJITA_HAVE_MSGVIEW True)
+    message(STATUS "Support for viewing mails is enabled (Qt WebEngine)")
 else()
-    set(TROJITA_HAVE_WEBKIT False)
-    message(STATUS "Disabling support for viewing mails, Qt Webkit is not available")
+    set(TROJITA_HAVE_WEBENGINE False)
+    set(TROJITA_HAVE_MSGVIEW False)
+    message(STATUS "Disabling support for viewing mails, Qt WebEngine is not available")
 endif()
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/configure.cmake.in
@@ -276,7 +280,7 @@ set(libUiUtils_SOURCES
     ${path_UiUtils}/QaimDfsIterator.cpp
 )
 
-if(WITH_WEBKIT)
+if(WITH_WEBENGINE)
     set(libUiUtils_SOURCES
         ${libUiUtils_SOURCES}
         ${path_UiUtils}/PartLoadingOptions.h
@@ -397,7 +401,7 @@ set(libDesktopGui_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/license.qrc
 )
 
-if(WITH_WEBKIT)
+if(WITH_WEBENGINE)
     set(libDesktopGui_SOURCES
         ${libDesktopGui_SOURCES}
         ${path_DesktopGui}/AddressRowWidget.cpp
@@ -414,8 +418,8 @@ if(WITH_WEBKIT)
         ${path_DesktopGui}/PartWalker.cpp
         ${path_DesktopGui}/PartWidget.cpp
         ${path_DesktopGui}/PartWidgetFactoryVisitor.cpp
+        ${path_DesktopGui}/PlainTextFindBar.cpp
         ${path_DesktopGui}/SimplePartWidget.cpp
-        ${path_DesktopGui}/UserAgentWebPage.cpp
 )
 endif()
 
@@ -445,6 +449,7 @@ set(libImap_SOURCES
     ${path_Imap}/Network/ForbiddenReply.cpp
     ${path_Imap}/Network/MsgPartNetAccessManager.cpp
     ${path_Imap}/Network/MsgPartNetworkReply.cpp
+    $<$<BOOL:${WITH_WEBENGINE}>:${path_Imap}/Network/MsgPartSchemeHandler.cpp>
     ${path_Imap}/Network/QQuickNetworkReplyWrapper.cpp
 
     ${path_Imap}/Model/Cache.cpp
@@ -679,6 +684,11 @@ target_link_libraries(Imap
         KF6::ItemModels
         Streams
 )
+if(WITH_WEBENGINE)
+    # Needed to compile MsgPartSchemeHandler (QWebEngineUrlSchemeHandler etc.).
+    # PUBLIC so that consumers (DesktopGui) get the include paths for its header.
+    target_link_libraries(Imap PUBLIC Qt6::WebEngineCore)
+endif()
 
 add_library(Cryptography STATIC ${libCryptography_SOURCES})
 set_property(TARGET Cryptography APPEND PROPERTY COMPILE_DEFINITIONS QT_NO_CAST_FROM_ASCII QT_NO_CAST_TO_ASCII)
@@ -826,10 +836,10 @@ if(WITH_DESKTOP)
             UiUtils
     )
 
-    if(WITH_WEBKIT)
+    if(WITH_WEBENGINE)
         target_link_libraries(DesktopGui
             PUBLIC
-                Qt6::WebKitWidgets
+                Qt6::WebEngineWidgets
     )
     endif()
 
@@ -928,10 +938,11 @@ if(BUILD_TESTING)
         PRIVATE
             Qt::Widgets
     )
-    if(WITH_WEBKIT)
+    if(WITH_WEBENGINE)
+        # Needed for the rendering/paste tests which run the plaintext through an actual QWebEngineView
         target_link_libraries(test_Html_formatting
             PRIVATE
-                Qt6::WebKitWidgets
+                Qt6::WebEngineWidgets
         )
     endif()
     trojita_test(Imap Imap_DisappearingMailboxes)
