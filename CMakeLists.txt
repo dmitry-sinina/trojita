@@ -252,6 +252,7 @@ feature_summary(FATAL_ON_MISSING_REQUIRED_PACKAGES INCLUDE_QUIET_PACKAGES DESCRI
 
 set(path_Common ${CMAKE_CURRENT_SOURCE_DIR}/src/Common)
 set(libCommon_SOURCES
+    ${path_Common}/AccountSettings.cpp
     ${path_Common}/Application.cpp
     ${path_Common}/ConnectionId.cpp
     ${path_Common}/FileLogger.cpp
@@ -452,6 +453,8 @@ set(libImap_SOURCES
     $<$<BOOL:${WITH_WEBENGINE}>:${path_Imap}/Network/MsgPartSchemeHandler.cpp>
     ${path_Imap}/Network/QQuickNetworkReplyWrapper.cpp
 
+    ${path_Imap}/Model/AccountsManager.cpp
+    ${path_Imap}/Model/AccountsTreeModel.cpp
     ${path_Imap}/Model/Cache.cpp
     ${path_Imap}/Model/CombinedCache.cpp
     ${path_Imap}/Model/DragAndDrop.cpp
@@ -945,6 +948,7 @@ if(BUILD_TESTING)
                 Qt6::WebEngineWidgets
         )
     endif()
+    trojita_test(Imap Imap_AccountsTreeModel)
     trojita_test(Imap Imap_DisappearingMailboxes)
     trojita_test(Imap Imap_Idle)
     trojita_test(Imap Imap_LowLevelParser)
@@ -998,6 +1002,11 @@ if(BUILD_TESTING)
     trojita_test(Misc Rfc5322)
     trojita_test(Misc RingBuffer)
     trojita_test(Misc SenderIdentitiesModel)
+    trojita_test(Misc SettingsMigration)
+    trojita_test(Misc AccountsManager)
+    target_link_libraries(test_AccountsManager PRIVATE Plugins)
+    trojita_test(Misc StartupConfigs)
+    target_link_libraries(test_StartupConfigs PRIVATE Plugins)
     trojita_test(Misc SqlCache)
     trojita_test(Misc algorithms)
     trojita_test(Misc rfccodecs)
