@@ -298,6 +298,16 @@ bool MailboxModel::dropTrojitaMessageList(const QString &mailboxName, const Qt::
     QDataStream stream(&const_cast<QByteArray &>(encodedData), QIODevice::ReadOnly);
 
     Q_ASSERT(!stream.atEnd());
+    QString origAccountId;
+    stream >> origAccountId;
+    if (origAccountId != static_cast<Model *>(sourceModel())->accountId()) {
+        // Messages cannot be copied or moved across accounts by a plain IMAP COPY;
+        // without this check a mailbox which happens to share its name with one in
+        // the originating account (INBOX, typically) would silently be used instead.
+        qDebug() << "Refusing a drag&drop of messages originating from another account";
+        return false;
+    }
+
     QString origMboxName;
     stream >> origMboxName;
     TreeItemMailbox *origMbox = static_cast<Model *>(sourceModel())->findMailboxByName(origMboxName);

@@ -290,6 +290,30 @@ public:
 
     void setNumberRefreshInterval(const int interval);
 
+    /** @short Stable, immutable identifier of the account this model belongs to
+
+    Set by ImapAccess. Drag & drop payloads carry it so that a drop can tell whether
+    it came from this very account -- a bare mailbox name is ambiguous as soon as more
+    than one account is open, because two accounts routinely have an INBOX each.
+    Empty for models which were never associated with an account (tests, mostly).
+    */
+    QString accountId() const;
+    void setAccountId(const QString &accountId);
+
+    /** @short Did the server definitively reject our credentials?
+
+    Sticky: retrying a password the server has already refused cannot help, and
+    repeated failed logins get accounts locked out or tripped by fail2ban. While this
+    is set, no new connection is opened for this account. Cleared by the user
+    supplying a different password, or by asking to reconnect explicitly.
+
+    Only a definitive rejection latches. A temporary failure -- UNAVAILABLE, a dropped
+    connection during login, a server too busy to authenticate -- is not a refused
+    credential and keeps the ordinary reconnect behaviour.
+    */
+    bool isAuthenticationRejected() const;
+    void setAuthenticationRejected(const bool rejected);
+
 public slots:
     /** @short Ask for an updated list of mailboxes on the server */
     void reloadMailboxList();
@@ -422,6 +446,8 @@ signals:
     void logged(uint parserId, const Common::LogMessage &message);
 
     void imapAuthErrorChanged(const QString &error);
+    /** @short Emitted when the account gets stuck on, or unstuck from, a refused password */
+    void authenticationRejectedChanged(const bool rejected);
 
 private:
     Model &operator=(const Model &);  // don't implement
@@ -577,10 +603,21 @@ private:
     PasswordAvailability m_hasImapPassword;
     /** @short Contains IMAP error output while password prompt process*/
     QString m_imapAuthError;
+    /** @short See isAuthenticationRejected() */
+    bool m_authenticationRejected = false;
+    /** @short The password the server refused, so re-offering it can be recognised
+
+    Without this the latch would clear the moment anything supplied the stored
+    password again -- which is precisely the loop it exists to stop.
+    */
+    QString m_rejectedPassword;
 
     QTimer *m_periodicMailboxNumbersRefresh;
 
     QStringList m_capabilitiesBlacklist;
+
+    /** @short See accountId() */
+    QString m_accountId;
 
 protected slots:
     void responseReceived();

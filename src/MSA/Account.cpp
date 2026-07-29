@@ -31,9 +31,12 @@
 namespace MSA {
 
 Account::Account(QObject *parent, QSettings *settings, const QString &accountName) :
-    QObject(parent), m_settings(settings), m_accountName(accountName),
+    QObject(parent), m_accountName(accountName),
     m_port(0), m_authenticateEnabled(false), m_reuseImapAuth(false), m_saveToImap(false), m_useBurl(false)
 {
+    // Same normalisation as ImapAccess: an empty name is the one pre-existing account
+    m_settings = std::make_unique<Common::AccountSettings>(
+                settings, accountName.isEmpty() ? Common::SettingsNames::firstAccountId : accountName);
     restoreSettings();
 }
 

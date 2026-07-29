@@ -24,6 +24,7 @@
 #ifndef GUI_MAILBOXTREEVIEW_H
 #define GUI_MAILBOXTREEVIEW_H
 
+#include <QHash>
 #include <QSettings>
 #include <QTreeView>
 
@@ -41,7 +42,12 @@ class MailBoxTreeView : public QTreeView
     Q_OBJECT
 public:
     explicit MailBoxTreeView(QWidget *parent, QSettings *settings);
-    void setDesiredExpansion(const QStringList &mailboxNames);
+    /** @short Which of @p accountId's mailboxes the user had unfolded
+
+    Per account: mailbox names are not unique across accounts, so a single flat set
+    would have two accounts expanding each other's INBOX.
+    */
+    void setDesiredExpansion(const QString &accountId, const QStringList &mailboxNames);
     void setModel(QAbstractItemModel *model) override;
 signals:
     /** @short User has changed their mind about the expanded/collapsed state of the mailbox tree
@@ -49,7 +55,7 @@ signals:
     Stuff which gets reported here might refer to mailboxes which do not even exist. At the same time,
     the code will not forget about those mailboxes which "aren't there yet".
     */
-    void mailboxExpansionChanged(const QStringList &mailboxNames);
+    void mailboxExpansionChanged(const QString &accountId, const QStringList &mailboxNames);
 protected:
     void dragMoveEvent(QDragMoveEvent *event) override;
     void dropEvent(QDropEvent *event) override;
@@ -57,8 +63,10 @@ protected:
     void resetWatchedMailboxes();
     Qt::DropAction defaultDropAction();
 private:
-    Imap::Mailbox::MailboxFinder *m_mailboxFinder;
-    QSet<QString> m_desiredExpansionState;
+    /** @short One finder per account, each searching below that account's own root */
+    QHash<QString, Imap::Mailbox::MailboxFinder *> m_mailboxFinders;
+    /** @short Desired expansion, keyed by account id */
+    QHash<QString, QSet<QString>> m_desiredExpansionState;
     QSettings *m_settings;
 };
 }

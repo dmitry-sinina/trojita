@@ -67,6 +67,12 @@ private slots:
 
     void testAuthFailure();
     void testAuthFailureNoRespCode();
+    /** @short A refused password latches, so nothing retries it on its own */
+    void testAuthRejectionLatches();
+    /** @short A temporary failure is not a refused password and must not latch */
+    void testTemporaryAuthFailureDoesNotLatch();
+    /** @short Supplying a different password is what un-latches it */
+    void testNewPasswordClearsRejection();
 
     void testExcessivePasswordPrompts();
 

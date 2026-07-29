@@ -217,6 +217,8 @@ bool MessageComposer::dropAttachmentList(QDataStream &stream)
         switch (kind) {
         case AttachmentItem::ATTACHMENT_IMAP_MESSAGE:
         {
+            if (!validateDropAccount(stream))
+                return false;
             QString mailbox;
             uint uidValidity;
             QList<uint> uids;
@@ -238,6 +240,8 @@ bool MessageComposer::dropAttachmentList(QDataStream &stream)
 
         case AttachmentItem::ATTACHMENT_IMAP_PART:
         {
+            if (!validateDropAccount(stream))
+                return false;
             QString mailbox;
             uint uidValidity;
             uint uid;
@@ -282,6 +286,23 @@ bool MessageComposer::dropAttachmentList(QDataStream &stream)
 }
 
 /** @short Check that the data representing a list of messages is correct */
+bool MessageComposer::validateDropAccount(QDataStream &stream) const
+{
+    QString accountId;
+    stream >> accountId;
+    if (stream.status() != QDataStream::Ok) {
+        qDebug() << "drag-and-drop: stream failed:" << stream.status();
+        return false;
+    }
+    if (!m_model || accountId != m_model->accountId()) {
+        // Mailbox names are not unique across accounts, so the rest of the payload
+        // cannot be resolved against this composer's model.
+        qDebug() << "drag-and-drop: refusing data which originated in another account";
+        return false;
+    }
+    return true;
+}
+
 bool MessageComposer::validateDropImapMessage(QDataStream &stream, QString &mailbox, uint &uidValidity, QList<uint> &uids) const
 {
     if (stream.status() != QDataStream::Ok) {
@@ -315,6 +336,8 @@ bool MessageComposer::dropImapMessage(QDataStream &stream)
         qDebug() << "drag-and-drop: cannot decode data: end of stream";
         return false;
     }
+    if (!validateDropAccount(stream))
+        return false;
     QString mailbox;
     uint uidValidity;
     QList<uint> uids;
@@ -374,6 +397,8 @@ bool MessageComposer::dropImapPart(QDataStream &stream)
         qDebug() << "drag-and-drop: cannot decode data: end of stream";
         return false;
     }
+    if (!validateDropAccount(stream))
+        return false;
     QString mailbox;
     uint uidValidity;
     uint uid;

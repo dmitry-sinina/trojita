@@ -25,6 +25,10 @@
 
 #include <QObject>
 
+#include <memory>
+
+#include "Common/AccountSettings.h"
+
 class QSettings;
 
 namespace MSA {
@@ -103,7 +107,8 @@ private slots:
     void maybeShowPortWarning();
 
 private:
-    QSettings *m_settings;
+    /** @short This account's own slice of the settings; see Common::AccountSettings */
+    std::unique_ptr<Common::AccountSettings> m_settings;
     QString m_accountName;
     QString m_server;
     QString m_username;

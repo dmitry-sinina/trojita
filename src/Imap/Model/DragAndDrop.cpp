@@ -27,6 +27,7 @@
 #include <QIODevice>
 #include <QMimeData>
 #include "Imap/Model/ItemRoles.h"
+#include "Imap/Model/Utils.h"
 
 namespace Imap {
 namespace Mailbox {
@@ -39,7 +40,11 @@ QMimeData *mimeDataForDragAndDrop(const QModelIndex &index)
 
     QByteArray buf;
     QDataStream stream(&buf, QIODevice::WriteOnly);
-    stream << index.data(RoleMailboxName).toString() <<
+    // The account id comes first: a mailbox name alone does not identify a mailbox
+    // once several accounts are open, and every reader has to check it before it
+    // trusts the rest of the payload.
+    stream << accountIdOfIndex(index) <<
+              index.data(RoleMailboxName).toString() <<
               index.data(RoleMailboxUidValidity).toUInt() <<
               index.data(RoleMessageUid).toUInt() <<
               index.data(RolePartPathToPart).toByteArray();

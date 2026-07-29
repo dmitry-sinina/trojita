@@ -31,7 +31,9 @@
 #include <QDir>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QInputDialog>
+#include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
@@ -41,7 +43,15 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStandardItemModel>
+#include <QHeaderView>
+#include <QStyledItemDelegate>
+#include <QPainter>
+#include <QSplitter>
+#include <QTimer>
+#include <QStackedWidget>
+#include <QTreeWidget>
 #include <QTabWidget>
+#include <QTableView>
 #include <QToolTip>
 #include <QVBoxLayout>
 #include "SettingsDialog.h"
@@ -77,23 +87,97 @@ bool checkProblemWithEmptyTextField(T *field, const QString &message)
     }
 }
 
-SettingsDialog::SettingsDialog(MainWindow *parent, Composer::SenderIdentitiesModel *identitiesModel,
-        Imap::Mailbox::FavoriteTagsModel *favoriteTagsModel, QSettings *settings):
-    QDialog(parent), mainWindow(parent), m_senderIdentities(identitiesModel), m_favoriteTags(favoriteTagsModel),
-        m_settings(settings)
+namespace {
+
+/** @short Draws the rule which separates the application sections from the accounts
+
+A QListWidget has no notion of a separator, and the sidebar is deliberately one level
+deep, so the rule is just an unselectable row which paints itself as a line.
+*/
+class SidebarDelegate : public QStyledItemDelegate
+{
+public:
+    enum { SeparatorRole = Qt::UserRole + 10 };
+
+    explicit SidebarDelegate(QObject *parent = nullptr) : QStyledItemDelegate(parent) {}
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        if (index.data(SeparatorRole).toBool()) {
+            painter->save();
+            QColor colour = option.palette.color(QPalette::Disabled, QPalette::Text);
+            colour.setAlpha(90);
+            painter->setPen(colour);
+            const int y = option.rect.center().y();
+            painter->drawLine(option.rect.left() + 4, y, option.rect.right() - 4, y);
+            painter->restore();
+            return;
+        }
+        QStyledItemDelegate::paint(painter, option, index);
+    }
+};
+
+}
+
+SettingsDialog::SettingsDialog(MainWindow *parent, Imap::Mailbox::FavoriteTagsModel *favoriteTagsModel,
+        QSettings *settings):
+    QDialog(parent), mainWindow(parent), m_favoriteTags(favoriteTagsModel), m_settings(settings)
 {
     setWindowTitle(tr("Settings"));
 
     QVBoxLayout *layout = new QVBoxLayout(this);
-    stack = new QTabWidget(this);
-    layout->addWidget(stack);
-    stack->setSizePolicy(QSizePolicy::MinimumExpanding, QSizePolicy::MinimumExpanding);
 
-    addPage(new GeneralPage(this, *m_settings, m_senderIdentities), tr("&General"));
-    addPage(new ImapPage(this, *m_settings), tr("I&MAP"));
-    addPage(new CachePage(this, *m_settings), tr("&Offline"));
-    addPage(new OutgoingPage(this, *m_settings), tr("&SMTP"));
-    addPage(new FavoriteTagsPage(this, *m_settings, m_favoriteTags), tr("Favorite &tags"));
+    // A sidebar rather than tabs: with several accounts, each having its own IMAP,
+    // SMTP, offline and identity settings, a flat row of tabs cannot show what belongs
+    // to what. The tree does: application-wide sections at the top, then one node per
+    // account with its own settings underneath.
+    auto *splitter = new QSplitter(Qt::Horizontal, this);
+
+    auto *sidebar = new QWidget(splitter);
+    auto *sidebarLayout = new QVBoxLayout(sidebar);
+    sidebarLayout->setContentsMargins(0, 0, 0, 0);
+    m_sections = new QListWidget(sidebar);
+    m_sections->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_sections->setMinimumWidth(160);
+    m_sections->setItemDelegate(new SidebarDelegate(m_sections));
+    sidebarLayout->addWidget(m_sections, 1);
+
+    // Managing the set of accounts belongs with the list of accounts, not on a page
+    // of its own
+    // Renaming and deleting live on the account's own page, where the account is;
+    // only creating one belongs beneath the list
+    m_addAccount = new QPushButton(tr("Add Account"), sidebar);
+    sidebarLayout->addWidget(m_addAccount);
+    connect(m_addAccount, &QAbstractButton::clicked, this, &SettingsDialog::addAccountClicked);
+
+    m_pageStack = new QStackedWidget(splitter);
+    splitter->addWidget(sidebar);
+    splitter->addWidget(m_pageStack);
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    layout->addWidget(splitter);
+
+    // Application-wide. These two are the only pages which exist unconditionally;
+    // everything else belongs to an account and is built with it.
+    m_generalPage = new GeneralPage(this, *m_settings);
+    m_generalIndex = addPage(m_generalPage);
+    m_favoriteTagsIndex = addPage(new FavoriteTagsPage(this, *m_settings, m_favoriteTags));
+
+    // Build the shown account's tabs up front, so that sizeHint() has an account page
+    // to measure. The rest are built when their row is first selected.
+    if (auto *account = mainWindow->imapAccess())
+        accountTabsFor(account->settings()->accountId());
+
+    // Adding, renaming or removing an account changes the sidebar itself
+    auto *manager = mainWindow->accountsManager();
+    connect(manager, &Imap::AccountsManager::accountAboutToBeRemoved,
+            this, &SettingsDialog::accountAboutToVanish);
+    connect(manager, &Imap::AccountsManager::accountAdded, this, [this](const QString &) { buildSectionList(); });
+    connect(manager, &Imap::AccountsManager::accountRemoved, this, [this](const QString &) { buildSectionList(); });
+    connect(manager, &Imap::AccountsManager::displayNameChanged, this, [this](const QString &) { buildSectionList(); });
+
+    buildSectionList();
+    connect(m_sections, &QListWidget::currentRowChanged, this, [this](int) { sectionChanged(); });
 
     buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, Qt::Horizontal, this);
     connect(buttons, &QDialogButtonBox::accepted, this, &SettingsDialog::accept);
@@ -101,6 +185,33 @@ SettingsDialog::SettingsDialog(MainWindow *parent, Composer::SenderIdentitiesMod
     layout->addWidget(buttons);
 
     EMIT_LATER_NOARG(this, reloadPasswordsRequested);
+}
+
+QSize SettingsDialog::sizeHint() const
+{
+    // QScrollArea's own size hint does not follow what is inside it, so the layout's
+    // preferred size can be *smaller* than a page's content -- ImapPage was 16px
+    // taller than the hint it reported, and so always opened with a scrollbar however
+    // large the dialog was. Ask the pages what they actually contain instead.
+    QSize content;
+    for (auto *page : pages) {
+        if (const auto *area = qobject_cast<const QScrollArea *>(page->asWidget())) {
+            if (area->widget())
+                content = content.expandedTo(area->widget()->sizeHint());
+        } else {
+            content = content.expandedTo(page->asWidget()->sizeHint());
+        }
+    }
+    if (!content.isValid())
+        return QDialog::sizeHint();
+
+    // Room for the sidebar, the tab bar above an account's pages, the button box and
+    // the frames around all of it, plus a little slack so the pages are not opened at
+    // exactly their minimum.
+    const QSize chrome(m_sections->minimumWidth() + 60, 120);
+    // Two independent requirements: never smaller than a page's content (the bug), and
+    // comfortably roomy rather than exactly minimal (the preference).
+    return QDialog::sizeHint().expandedTo(content + chrome).expandedTo(QDialog::sizeHint() * 1.5);
 }
 
 void SettingsDialog::setOriginalPlugins(const QString &passwordPlugin, const QString &addressBookPlugin,
@@ -114,7 +225,13 @@ void SettingsDialog::setOriginalPlugins(const QString &passwordPlugin, const QSt
 void SettingsDialog::adjustSizeToScrollAreas()
 {
     QScrollArea *area = qobject_cast<QScrollArea*>(sender());
-    Q_ASSERT(area && area->widget());
+    if (!area || !area->widget()) {
+        // Not every page is a scroll area wrapping a content widget -- AccountsPage
+        // is a plain widget whose list scrolls itself -- and there is nothing to
+        // align for those. This used to be a Q_ASSERT, which compiles away in a
+        // release build and left a null dereference behind.
+        return;
+    }
 
     // task #A: figure the "minimum" size for the tabwidget
 
@@ -132,22 +249,17 @@ void SettingsDialog::adjustSizeToScrollAreas()
     minSize.setWidth(qMax(area->width(), minSize.width()));
     minSize.setHeight(qMax(area->height(), minSize.height()));
 
-    // task #B: find the QStackedWidget inside the QTabWidget to determine its margins
-    Q_FOREACH(const QObject *o, stack->children()) {
-        if (const QStackedWidget *actualStack = qobject_cast<const QStackedWidget*>(o)) {
-            minSize.setWidth(minSize.width() + stack->width() - actualStack->width());
-            minSize.setHeight(minSize.height() + stack->height() - actualStack->height());
-            break;
-        }
-    }
+    // task #B used to dig the QStackedWidget out of the QTabWidget to allow for the
+    // tab bar's margins. The pages now live in a QStackedWidget directly, with the
+    // sections beside it rather than above, so there is nothing to subtract.
 
     // task #C: convince the dialog to the new size
-    // #C.1: arrest the tabwidget
-    stack->setMinimumSize(minSize);
+    // #C.1: arrest the page area
+    m_pageStack->setMinimumSize(minSize);
     // #C.2: force a relayout of the dialog (do NOT use "adjustSize", which may still shrink)
     layout()->activate();
-    // #C.3: release the tabwidget minimum size
-    stack->setMinimumSize(QSize(0, 0));
+    // #C.3: release the page area minimum size
+    m_pageStack->setMinimumSize(QSize(0, 0));
 }
 
 Plugins::PluginManager *SettingsDialog::pluginManager()
@@ -166,7 +278,7 @@ void SettingsDialog::accept()
 
     Q_FOREACH(ConfigurationWidgetInterface *page, pages) {
         if (!page->checkValidity()) {
-            stack->setCurrentWidget(page->asWidget());
+            showPage(page);
             return;
         }
         connect(page->asWidget(), SIGNAL(saved()), this, SLOT(slotAccept())); // new-signal-slot: we're abusing the type system a bit here, cannot use the new syntax
@@ -229,17 +341,484 @@ void SettingsDialog::reject()
     HANDLE_PLUGIN(password, Password)
     HANDLE_PLUGIN(spellchecker, Spellchecker)
 #undef HANDLE_PLUGIN
-    m_senderIdentities->loadFromSettings(*m_settings);
+    // Identities are edited on the live models, so cancelling has to put every
+    // account's back to what is on disk -- not just the one which happened to be shown
+    mainWindow->reloadIdentitiesFromSettings();
     m_favoriteTags->loadFromSettings(*m_settings);
     QDialog::reject();
 }
 
-void SettingsDialog::addPage(ConfigurationWidgetInterface *page, const QString &title)
+AccountTabs *SettingsDialog::accountTabsFor(const QString &accountId)
 {
-    stack->addTab(page->asWidget(), title);
+    if (auto *existing = m_accountPages.value(accountId))
+        return existing;
+    auto *account = mainWindow->accountsManager()->accountById(accountId);
+    if (!account)
+        return nullptr;
+
+    auto *tabs = new AccountTabs(this, mainWindow, account);
+    for (auto *page : tabs->pages())
+        registerPage(page);
+    m_pageStack->addWidget(tabs);
+    m_accountPages.insert(accountId, tabs);
+    return tabs;
+}
+
+void SettingsDialog::accountAboutToVanish(const QString &accountId)
+{
+    auto *tabs = m_accountPages.take(accountId);
+    if (!tabs)
+        return;
+
+    // Nothing of this account's is saved on the way out -- it is being deleted, and
+    // its AccountSettings, MSA::Account and password watcher go with it. Unregistering
+    // first is what keeps the OK path from reaching into them afterwards.
+    for (auto *page : tabs->pages())
+        unregisterPage(page);
+    m_pageStack->removeWidget(tabs);
+    // Safe to destroy outright: removeAccount() defers the deletion out of the button's
+    // own slot, so no code belonging to these pages is on the stack here
+    delete tabs;
+}
+
+void SettingsDialog::registerPage(ConfigurationWidgetInterface *page)
+{
+    if (auto *area = qobject_cast<QScrollArea *>(page->asWidget())) {
+
+        // A QScrollArea's size hint ignores what is inside it, so a page whose content
+        // is taller than that hint opens with a scrollbar however big the dialog is --
+        // ImapPage did exactly that. AdjustToContents makes the hint follow the
+        // content, which is what adjustSizeToScrollAreas() was compensating for.
+        area->setSizeAdjustPolicy(QAbstractScrollArea::AdjustToContents);
+    }
     connect(page->asWidget(), SIGNAL(widgetsUpdated()), SLOT(adjustSizeToScrollAreas())); // new-signal-slot: we're abusing the type system a bit here, cannot use the new syntax
     QMetaObject::invokeMethod(page->asWidget(), "updateWidgets", Qt::QueuedConnection);
     pages << page;
+}
+
+void SettingsDialog::showPage(ConfigurationWidgetInterface *page)
+{
+    auto *widget = page->asWidget();
+    // An account's pages are tabs inside its entry in the stack, not entries of their
+    // own, so showing one means selecting its account in the sidebar, that account's
+    // entry in the stack, and the tab within it. Handing the tab straight to
+    // setCurrentWidget() does nothing at all -- it is not a child of the stack.
+    for (auto it = m_accountPages.constBegin(); it != m_accountPages.constEnd(); ++it) {
+        auto *tabs = it.value();
+        const int tabIndex = tabs->indexOf(widget);
+        if (tabIndex < 0)
+            continue;
+        for (int row = 0; row < m_sections->count(); ++row) {
+            if (m_sections->item(row)->data(Qt::UserRole + 1).toString() == it.key()) {
+                m_sections->setCurrentRow(row);
+                break;
+            }
+        }
+        m_pageStack->setCurrentWidget(tabs);
+        tabs->setCurrentIndex(tabIndex);
+        return;
+    }
+
+    // An application-wide page: its own entry in the stack, and its own sidebar row
+    const int index = m_pageStack->indexOf(widget);
+    if (index < 0)
+        return;
+    for (int row = 0; row < m_sections->count(); ++row) {
+        auto *item = m_sections->item(row);
+        if (item->data(Qt::UserRole + 1).toString().isEmpty()
+                && item->data(Qt::UserRole).toInt() == index) {
+            m_sections->setCurrentRow(row);
+            break;
+        }
+    }
+    m_pageStack->setCurrentIndex(index);
+}
+
+void SettingsDialog::unregisterPage(ConfigurationWidgetInterface *page)
+{
+    // Including the queued updateWidgets() which registerPage() posted, if it has not
+    // been delivered yet: it would run against a page whose account is already gone
+    page->asWidget()->disconnect(this);
+    disconnect(page->asWidget(), nullptr, this, nullptr);
+    pages.removeAll(page);
+}
+
+int SettingsDialog::addPage(ConfigurationWidgetInterface *page)
+{
+    registerPage(page);
+    return m_pageStack->addWidget(page->asWidget());
+}
+
+/** @short Rebuild the sidebar from the current set of accounts */
+void SettingsDialog::buildSectionList(const QString &selectAccountId)
+{
+    if (m_rebuildingSections)
+        return;
+    m_rebuildingSections = true;
+    // Anything below can re-point the pages, which can emit signals asking for another
+    // rebuild; let this one finish rather than nesting
+    struct Guard {
+        bool &flag;
+        ~Guard() { flag = false; }
+    } guard{m_rebuildingSections};
+
+    // Remember where the user was, so renaming an account does not move them; adding
+    // one passes the new account explicitly instead.
+    const QString wantedAccount = selectAccountId.isEmpty() ? selectedSidebarAccount() : selectAccountId;
+    const int wantedPage = m_pageStack->currentIndex();
+
+    QSignalBlocker blocker(m_sections);
+    m_sections->clear();
+
+    auto addSection = [this](const QString &title, int pageIndex, const QString &accountId) {
+        auto *item = new QListWidgetItem(title, m_sections);
+        item->setData(Qt::UserRole, pageIndex);
+        item->setData(Qt::UserRole + 1, accountId);
+        return item;
+    };
+
+    addSection(tr("General"), m_generalIndex, QString());
+    addSection(tr("Favorite tags"), m_favoriteTagsIndex, QString());
+
+    // A rule rather than a parent item: the sidebar is one level deep, so the accounts
+    // are simply the entries below the line
+    auto *rule = new QListWidgetItem(m_sections);
+    rule->setFlags(Qt::NoItemFlags);
+    rule->setData(SidebarDelegate::SeparatorRole, true);
+    rule->setSizeHint(QSize(0, 9));
+
+    QListWidgetItem *toSelect = nullptr;
+    for (const auto &accountId : mainWindow->accountsManager()->accountIds()) {
+        // An account's page index is not known until its tabs exist, which is why the
+        // row carries its id and sectionChanged() resolves the widget
+        auto *item = addSection(mainWindow->accountsManager()->displayName(accountId),
+                                -1, accountId);
+        if (accountId == wantedAccount)
+            toSelect = item;
+    }
+
+    if (!toSelect) {
+        for (int i = 0; i < m_sections->count(); ++i) {
+            auto *item = m_sections->item(i);
+            if (item->flags() != Qt::NoItemFlags
+                    && item->data(Qt::UserRole + 1).toString().isEmpty()
+                    && item->data(Qt::UserRole).toInt() == wantedPage) {
+                toSelect = item;
+                break;
+            }
+        }
+    }
+    blocker.unblock();
+    m_sections->setCurrentItem(toSelect ? toSelect : m_sections->item(0));
+    sectionChanged();
+}
+
+QString SettingsDialog::selectedSidebarAccount() const
+{
+    auto *item = m_sections->currentItem();
+    return item ? item->data(Qt::UserRole + 1).toString() : QString();
+}
+
+void SettingsDialog::sectionChanged()
+{
+    auto *item = m_sections->currentItem();
+    if (!item || item->flags() == Qt::NoItemFlags)
+        return;
+
+    const QString accountId = item->data(Qt::UserRole + 1).toString();
+    if (accountId.isEmpty()) {
+        m_pageStack->setCurrentIndex(item->data(Qt::UserRole).toInt());
+        return;
+    }
+    // An account's tabs are built the first time its row is selected, and live exactly
+    // as long as the account does
+    if (auto *tabs = accountTabsFor(accountId))
+        m_pageStack->setCurrentWidget(tabs);
+}
+
+void SettingsDialog::addAccountClicked()
+{
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, tr("Add Account"), tr("Account name:"),
+                                               QLineEdit::Normal, QString(), &ok);
+    if (!ok)
+        return;
+    auto *account = mainWindow->accountsManager()->addAccount(name.trimmed());
+    buildSectionList(account->settings()->accountId());
+}
+
+void SettingsDialog::removeAccount(const QString &accountId)
+{
+    if (accountId.isEmpty())
+        return;
+    auto *manager = mainWindow->accountsManager();
+    const bool isLast = manager->accountCount() < 2;
+
+    // Everything this drops is gone for good, so say so rather than just asking
+    const QString question = isLast
+            ? tr("<p>Really remove the account <b>%1</b>?</p>"
+                 "<p>Its settings, its offline cache and its stored passwords will be "
+                 "deleted. Mail on the server is not touched.</p>"
+                 "<p>This is the only account, so Trojit&aacute; will be left with none "
+                 "until you add one.</p>")
+            : tr("<p>Really remove the account <b>%1</b>?</p>"
+                 "<p>Its settings, its offline cache and its stored passwords "
+                 "will be deleted. Mail on the server is not touched.</p>");
+    if (QMessageBox::question(this, tr("Remove Account"),
+                              question.arg(manager->displayName(accountId).toHtmlEscaped()),
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+
+    // Out of this call: removing the account destroys the very page whose Delete
+    // button is running this, and returning into a freed widget is how deleting an
+    // account used to crash. Everything downstream -- accountAboutToVanish() here,
+    // MainWindow::forgetAccount() -- then runs with nothing of the account's on the
+    // stack. AccountsManager::accountRemoved is already wired to buildSectionList().
+    QTimer::singleShot(0, this, [this, accountId]() {
+        mainWindow->accountsManager()->removeAccount(accountId);
+    });
+}
+
+AccountTabs::AccountTabs(SettingsDialog *parent, MainWindow *mainWindow, Imap::ImapAccess *account)
+    : QTabWidget(parent), m_accountId(account->settings()->accountId())
+{
+    Q_ASSERT(account);
+    auto *accountPage = new AccountPage(parent, mainWindow, account);
+    auto *imapPage = new ImapPage(parent, account);
+    auto *outgoingPage = new OutgoingPage(parent, account);
+    auto *cachePage = new CachePage(parent, account);
+    auto *identitiesPage = new IdentitiesPage(parent, mainWindow, account);
+
+    addTab(accountPage, tr("&Account"));
+    addTab(imapPage, tr("I&MAP"));
+    addTab(outgoingPage, tr("&SMTP"));
+    addTab(cachePage, tr("&Offline"));
+    addTab(identitiesPage, tr("I&dentities"));
+
+    m_pages << accountPage << imapPage << outgoingPage << cachePage << identitiesPage;
+}
+
+
+AccountPage::AccountPage(SettingsDialog *parent, MainWindow *mainWindow, Imap::ImapAccess *account)
+    : QWidget(parent), m_parent(parent), m_mainWindow(mainWindow)
+    , m_accountId(account->settings()->accountId())
+{
+    Q_ASSERT(account);
+    auto *layout = new QVBoxLayout(this);
+
+    auto *form = new QFormLayout();
+    m_name = new QLineEdit(this);
+    form->addRow(tr("Account name:"), m_name);
+    m_serverSummary = new QLabel(this);
+    m_serverSummary->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    form->addRow(tr("Server:"), m_serverSummary);
+    layout->addLayout(form);
+
+    layout->addStretch();
+
+    auto *buttonRow = new QHBoxLayout();
+    m_remove = new QPushButton(tr("Delete Account..."), this);
+    buttonRow->addWidget(m_remove);
+    buttonRow->addStretch();
+    layout->addLayout(buttonRow);
+
+    // The name is applied as soon as the user leaves the field, so the sidebar and the
+    // From dropdown agree with what is on screen without waiting for Save
+    connect(m_name, &QLineEdit::editingFinished, this, &AccountPage::nameEdited);
+    connect(m_remove, &QAbstractButton::clicked, this, &AccountPage::removeClicked);
+
+    // Filling the field in is not the user editing it
+    {
+        QSignalBlocker blocker(m_name);
+        m_name->setText(m_mainWindow->accountsManager()->displayName(m_accountId));
+    }
+
+    const QString user = account->username();
+    const QString server = account->server();
+    m_serverSummary->setText(server.isEmpty()
+                             ? tr("not configured yet")
+                             : (user.isEmpty() ? server : user + QLatin1Char('@') + server));
+    m_remove->setToolTip(tr("Delete this account, its offline cache and its stored passwords"));
+}
+
+void AccountPage::updateWidgets()
+{
+    emit widgetsUpdated();
+}
+
+void AccountPage::nameEdited()
+{
+    auto *manager = m_mainWindow->accountsManager();
+    const QString wanted = m_name->text().trimmed();
+    if (wanted.isEmpty() || wanted == manager->displayName(m_accountId))
+        return;
+    // setDisplayName emits displayNameChanged, which the dialog already listens to
+    manager->setDisplayName(m_accountId, wanted);
+}
+
+void AccountPage::removeClicked()
+{
+    m_parent->removeAccount(m_accountId);
+}
+
+void AccountPage::save(QSettings &s)
+{
+    // The name is applied as it is edited; nothing here is deferred
+    Q_UNUSED(s);
+    emit saved();
+}
+
+QWidget *AccountPage::asWidget()
+{
+    return this;
+}
+
+bool AccountPage::checkValidity() const
+{
+    return true;
+}
+
+bool AccountPage::passwordFailures(QString &message) const
+{
+    Q_UNUSED(message);
+    return false;
+}
+
+IdentitiesPage::IdentitiesPage(SettingsDialog *parent, MainWindow *mainWindow, Imap::ImapAccess *account)
+    : QWidget(parent), m_parent(parent), m_mainWindow(mainWindow)
+    , m_accountSettings(account->settings())
+    , m_identitiesModel(mainWindow->senderIdentitiesModel(account->settings()->accountId()))
+{
+    Q_ASSERT(account);
+    // MainWindow gives every account an identities model as it is created, so an
+    // account which exists always has one to edit
+    Q_ASSERT(m_identitiesModel);
+    auto *layout = new QVBoxLayout(this);
+
+    m_view = new QTableView(this);
+    m_view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_view->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_view->setGridStyle(Qt::NoPen);
+    m_view->horizontalHeader()->setStretchLastSection(true);
+    layout->addWidget(m_view, 1);
+
+    auto *buttonRow = new QHBoxLayout();
+    m_addButton = new QPushButton(tr("Add..."), this);
+    m_editButton = new QPushButton(tr("Edit..."), this);
+    m_deleteButton = new QPushButton(tr("Delete"), this);
+    m_upButton = new QPushButton(UiUtils::loadIcon(QStringLiteral("go-up")), QString(), this);
+    m_downButton = new QPushButton(UiUtils::loadIcon(QStringLiteral("go-down")), QString(), this);
+    for (auto *b : {m_addButton, m_editButton, m_deleteButton, m_upButton, m_downButton})
+        buttonRow->addWidget(b);
+    buttonRow->addStretch();
+    layout->addLayout(buttonRow);
+
+    connect(m_addButton, &QAbstractButton::clicked, this, &IdentitiesPage::addButtonClicked);
+    connect(m_editButton, &QAbstractButton::clicked, this, &IdentitiesPage::editButtonClicked);
+    connect(m_deleteButton, &QAbstractButton::clicked, this, &IdentitiesPage::deleteButtonClicked);
+    connect(m_upButton, &QAbstractButton::clicked, this, [this]() { moveIdentityBy(-1); });
+    connect(m_downButton, &QAbstractButton::clicked, this, [this]() { moveIdentityBy(1); });
+    connect(m_view, &QAbstractItemView::clicked, this, &IdentitiesPage::updateWidgets);
+    connect(m_view, &QAbstractItemView::doubleClicked, this, &IdentitiesPage::editButtonClicked);
+
+    m_view->setModel(m_identitiesModel);
+    m_view->hideColumn(Composer::SenderIdentitiesModel::COLUMN_ORGANIZATION);
+    m_view->setColumnHidden(Composer::SenderIdentitiesModel::COLUMN_SIGNATURE, true);
+    m_view->resizeColumnToContents(Composer::SenderIdentitiesModel::COLUMN_NAME);
+    m_view->resizeRowsToContents();
+    updateWidgets();
+}
+
+void IdentitiesPage::updateWidgets()
+{
+    const bool valid = m_view->currentIndex().isValid();
+    m_editButton->setEnabled(valid);
+    m_deleteButton->setEnabled(valid);
+    m_upButton->setEnabled(valid && m_view->currentIndex().row() > 0);
+    m_downButton->setEnabled(valid && m_view->currentIndex().row() < m_identitiesModel->rowCount() - 1);
+    m_view->resizeColumnToContents(Composer::SenderIdentitiesModel::COLUMN_NAME);
+    emit widgetsUpdated();
+}
+
+void IdentitiesPage::moveIdentityBy(const int offset)
+{
+    const int from = m_view->currentIndex().row();
+    const int to = from + offset;
+    if (from < 0 || to < 0 || to >= m_identitiesModel->rowCount())
+        return;
+    m_identitiesModel->moveIdentity(from, to);
+    updateWidgets();
+}
+
+void IdentitiesPage::addButtonClicked()
+{
+    m_identitiesModel->appendIdentity(Composer::ItemSenderIdentity());
+    m_view->setCurrentIndex(m_identitiesModel->index(m_identitiesModel->rowCount() - 1, 0));
+    auto *dialog = new EditIdentity(this, m_identitiesModel, m_view->currentIndex());
+    dialog->setDeleteOnReject();
+    dialog->setWindowTitle(tr("Add Identity"));
+    dialog->setModal(true);
+    dialog->show();
+    updateWidgets();
+}
+
+void IdentitiesPage::editButtonClicked()
+{
+    if (!m_view->currentIndex().isValid())
+        return;
+    auto *dialog = new EditIdentity(this, m_identitiesModel, m_view->currentIndex());
+    dialog->setDeleteOnReject(false);
+    dialog->setWindowTitle(tr("Edit Identity"));
+    dialog->setModal(true);
+    dialog->show();
+    updateWidgets();
+}
+
+void IdentitiesPage::deleteButtonClicked()
+{
+    if (!m_view->currentIndex().isValid())
+        return;
+    const int row = m_view->currentIndex().row();
+    if (QMessageBox::question(this, tr("Delete Identity?"),
+                              tr("Are you sure you want to delete identity %1 <%2>?")
+                              .arg(m_identitiesModel->index(row, Composer::SenderIdentitiesModel::COLUMN_NAME).data().toString(),
+                                   m_identitiesModel->index(row, Composer::SenderIdentitiesModel::COLUMN_EMAIL).data().toString()),
+                              QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+        m_identitiesModel->removeIdentityAt(row);
+        updateWidgets();
+    }
+}
+
+void IdentitiesPage::save(QSettings &s)
+{
+    // Into the owning account's group
+    m_identitiesModel->saveToSettings(s, Common::AccountSettings::groupFor(
+                                          m_accountSettings->accountId()) + QLatin1Char('/'));
+    emit saved();
+}
+
+QWidget *IdentitiesPage::asWidget()
+{
+    return this;
+}
+
+bool IdentitiesPage::checkValidity() const
+{
+    if (m_identitiesModel->rowCount() < 1) {
+        // Used to live on GeneralPage, back when there was one set of identities for
+        // the whole application. An account cannot send mail without one.
+        QToolTip::showText(m_view->mapToGlobal(QPoint(10, m_view->height() / 2)),
+                           tr("Please define some identities here"), nullptr);
+        return false;
+    }
+    return true;
+}
+
+bool IdentitiesPage::passwordFailures(QString &message) const
+{
+    Q_UNUSED(message);
+    return false;
 }
 
 FavoriteTagsPage::FavoriteTagsPage(SettingsDialog *parent, QSettings &s, Imap::Mailbox::FavoriteTagsModel *favoriteTagsModel):
@@ -348,26 +927,10 @@ bool FavoriteTagsPage::passwordFailures(QString &message) const
     return false;
 }
 
-GeneralPage::GeneralPage(SettingsDialog *parent, QSettings &s, Composer::SenderIdentitiesModel *identitiesModel):
-    QScrollArea(parent), Ui_GeneralPage(), m_identitiesModel(identitiesModel), m_parent(parent)
+GeneralPage::GeneralPage(SettingsDialog *parent, QSettings &s):
+    QScrollArea(parent), Ui_GeneralPage(), m_parent(parent)
 {
     Ui_GeneralPage::setupUi(this);
-    Q_ASSERT(m_identitiesModel);
-    editButton->setEnabled(false);
-    deleteButton->setEnabled(false);
-    moveUpButton->setIcon(UiUtils::loadIcon(QStringLiteral("go-up")));
-    moveDownButton->setIcon(UiUtils::loadIcon(QStringLiteral("go-down")));
-    moveUpButton->setEnabled(false);
-    moveDownButton->setEnabled(false);
-    identityTabelView->setModel(m_identitiesModel);
-    identityTabelView->setSelectionBehavior(QAbstractItemView::SelectRows);
-    identityTabelView->setSelectionMode(QAbstractItemView::SingleSelection);
-    identityTabelView->setGridStyle(Qt::NoPen);
-    identityTabelView->hideColumn(Composer::SenderIdentitiesModel::COLUMN_ORGANIZATION);
-    identityTabelView->setColumnHidden(Composer::SenderIdentitiesModel::COLUMN_SIGNATURE, true);
-    identityTabelView->resizeColumnToContents(Composer::SenderIdentitiesModel::COLUMN_NAME);
-    identityTabelView->resizeRowsToContents();
-    identityTabelView->horizontalHeader()->setStretchLastSection(true);
 
     Plugins::PluginManager *pluginManager = parent->pluginManager();
     QMap<QString, QString>::const_iterator it;
@@ -427,19 +990,7 @@ GeneralPage::GeneralPage(SettingsDialog *parent, QSettings &s, Composer::SenderI
     guiStartMinimizedCheckbox->setChecked(s.value(Common::SettingsNames::guiStartMinimized, QVariant(false)).toBool());
 
     preferPlaintextCheckbox->setChecked(s.value(Common::SettingsNames::guiPreferPlaintextRendering).toBool());
-    revealTrojitaVersions->setChecked(s.value(Common::SettingsNames::interopRevealVersions, QVariant(true)).toBool());
 
-    connect(identityTabelView, &QAbstractItemView::clicked, this, &GeneralPage::updateWidgets);
-    connect(identityTabelView, &QAbstractItemView::doubleClicked, this, &GeneralPage::editButtonClicked);
-    connect(m_identitiesModel, &QAbstractItemModel::layoutChanged, this, &GeneralPage::updateWidgets);
-    connect(m_identitiesModel, &QAbstractItemModel::rowsInserted, this, &GeneralPage::updateWidgets);
-    connect(m_identitiesModel, &QAbstractItemModel::rowsRemoved, this, &GeneralPage::updateWidgets);
-    connect(m_identitiesModel, &QAbstractItemModel::dataChanged, this, &GeneralPage::updateWidgets);
-    connect(moveUpButton, &QAbstractButton::clicked, this, &GeneralPage::moveIdentityUp);
-    connect(moveDownButton, &QAbstractButton::clicked, this, &GeneralPage::moveIdentityDown);
-    connect(addButton, &QAbstractButton::clicked, this, &GeneralPage::addButtonClicked);
-    connect(editButton, &QAbstractButton::clicked, this, &GeneralPage::editButtonClicked);
-    connect(deleteButton, &QAbstractButton::clicked, this, &GeneralPage::deleteButtonClicked);
     connect(passwordBox, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &GeneralPage::passwordPluginChanged);
 
     connect(this, &GeneralPage::reloadPasswords, m_parent, &SettingsDialog::reloadPasswordsRequested);
@@ -460,76 +1011,13 @@ void GeneralPage::passwordPluginChanged()
 
 void GeneralPage::updateWidgets()
 {
-    bool enabled = identityTabelView->currentIndex().isValid();
-    deleteButton->setEnabled(enabled);
-    editButton->setEnabled(enabled);
-    bool upEnabled = m_identitiesModel->rowCount() > 0 && identityTabelView->currentIndex().row() > 0;
-    bool downEnabled = m_identitiesModel->rowCount() > 0 && identityTabelView->currentIndex().isValid() &&
-            identityTabelView->currentIndex().row() < m_identitiesModel->rowCount() - 1;
-    moveUpButton->setEnabled(upEnabled);
-    moveDownButton->setEnabled(downEnabled);
-
-    identityTabelView->resizeColumnToContents(Composer::SenderIdentitiesModel::COLUMN_NAME);
-
+    // Nothing on this page depends on anything else on it; the identities moved to
+    // IdentitiesPage, under the account which owns them.
     emit widgetsUpdated();
-}
-
-void GeneralPage::moveIdentityUp()
-{
-    int from = identityTabelView->currentIndex().row();
-    int to = identityTabelView->currentIndex().row() - 1;
-
-    m_identitiesModel->moveIdentity(from, to);
-    updateWidgets();
-}
-
-void GeneralPage::moveIdentityDown()
-{
-    int from = identityTabelView->currentIndex().row();
-    int to = identityTabelView->currentIndex().row() + 1;
-
-    m_identitiesModel->moveIdentity(from, to);
-    updateWidgets();
-}
-
-void GeneralPage::addButtonClicked()
-{
-    m_identitiesModel->appendIdentity(Composer::ItemSenderIdentity());
-    identityTabelView->setCurrentIndex(m_identitiesModel->index(m_identitiesModel->rowCount() - 1, 0));
-    EditIdentity *dialog = new EditIdentity(this, m_identitiesModel, identityTabelView->currentIndex());
-    dialog->setDeleteOnReject();
-    dialog->setWindowTitle(tr("Add New Identity"));
-    dialog->show();
-    updateWidgets();
-}
-
-void GeneralPage::editButtonClicked()
-{
-    EditIdentity *dialog = new EditIdentity(this,  m_identitiesModel, identityTabelView->currentIndex());
-    dialog->setWindowTitle(tr("Edit Identity"));
-    dialog->show();
-}
-
-void GeneralPage::deleteButtonClicked()
-{
-    Q_ASSERT(identityTabelView->currentIndex().isValid());
-    QMessageBox::StandardButton answer =
-            QMessageBox::question(this, tr("Delete Identity?"),
-                                  tr("Are you sure you want to delete identity %1 <%2>?").arg(
-                                      m_identitiesModel->index(identityTabelView->currentIndex().row(),
-                                                               Composer::SenderIdentitiesModel::COLUMN_NAME).data().toString(),
-                                      m_identitiesModel->index(identityTabelView->currentIndex().row(),
-                                                               Composer::SenderIdentitiesModel::COLUMN_EMAIL).data().toString()),
-                                  QMessageBox::Yes | QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
-        m_identitiesModel->removeIdentityAt(identityTabelView->currentIndex().row());
-        updateWidgets();
-    }
 }
 
 void GeneralPage::save(QSettings &s)
 {
-    m_identitiesModel->saveToSettings(s);
     s.setValue(Common::SettingsNames::autoMarkReadEnabled, markReadCheckbox->isChecked());
     s.setValue(Common::SettingsNames::autoMarkReadSeconds, markReadSeconds->value());
     s.setValue(Common::SettingsNames::mboxDropAction,
@@ -537,7 +1025,6 @@ void GeneralPage::save(QSettings &s)
     s.setValue(Common::SettingsNames::guiPreferPlaintextRendering, preferPlaintextCheckbox->isChecked());
     s.setValue(Common::SettingsNames::guiShowSystray, guiSystrayCheckbox->isChecked());
     s.setValue(Common::SettingsNames::guiStartMinimized, guiStartMinimizedCheckbox->isChecked());
-    s.setValue(Common::SettingsNames::interopRevealVersions, revealTrojitaVersions->isChecked());
 
 #define HANDLE_PLUGIN(LOWERCASE, UPPERCASE) \
     const QString &LOWERCASE##Plugin = m_parent->pluginManager()->LOWERCASE##Plugin(); \
@@ -561,11 +1048,6 @@ QWidget *GeneralPage::asWidget()
 
 bool GeneralPage::checkValidity() const
 {
-    if (m_identitiesModel->rowCount() < 1) {
-        QToolTip::showText(identityTabelView->mapToGlobal(QPoint(10, identityTabelView->height() / 2)),
-                           tr("Please define some identities here"), nullptr);
-        return false;
-    }
     return true;
 }
 
@@ -694,8 +1176,10 @@ void EditFavoriteTag::onReject()
         m_favoriteTagsModel->removeTagAt(currentIndex.row());
 }
 
-ImapPage::ImapPage(SettingsDialog *parent, QSettings &s): QScrollArea(parent), Ui_ImapPage(), m_parent(parent)
+ImapPage::ImapPage(SettingsDialog *parent, Imap::ImapAccess *account): QScrollArea(parent), Ui_ImapPage(), m_parent(parent),
+    m_account(account), m_accountSettings(account->settings()), m_pwWatcher(account->passwordWatcher())
 {
+    Q_ASSERT(account);
     Ui_ImapPage::setupUi(this);
     method->insertItem(NETWORK, tr("Network Connection"));
     method->insertItem(PROCESS, tr("Local Process"));
@@ -703,6 +1187,37 @@ ImapPage::ImapPage(SettingsDialog *parent, QSettings &s): QScrollArea(parent), U
     encryption->insertItem(NONE, tr("No encryption"));
     encryption->insertItem(STARTTLS, tr("Use encryption (STARTTLS)"));
     encryption->insertItem(SSL, tr("Force encryption (TLS)"));
+    portWarning->setStyleSheet(SettingsDialog::warningStyleSheet);
+    imapPort->setValidator(new QIntValidator(1, 65535, this));
+
+    // Wired once: these follow the widgets, not the account
+    connect(imapPort, &QLineEdit::textChanged, this, &ImapPage::maybeShowPortWarning);
+    connect(encryption, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ImapPage::maybeShowPortWarning);
+    connect(method, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ImapPage::maybeShowPortWarning);
+    connect(encryption, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ImapPage::changePort);
+    connect(imapPass, &QLineEdit::textChanged, this, &ImapPage::updateWidgets);
+    connect(method, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ImapPage::updateWidgets);
+
+    // The password watcher belongs to the account, and so does this page, so these
+    // hold for as long as either exists
+    connect(m_pwWatcher, &UiUtils::PasswordWatcher::stateChanged, this, &ImapPage::updateWidgets);
+    connect(m_pwWatcher, &UiUtils::PasswordWatcher::savingFailed, this, [this]() { emit saved(); });
+    connect(m_pwWatcher, &UiUtils::PasswordWatcher::savingDone, this, [this]() { emit saved(); });
+    connect(m_pwWatcher, &UiUtils::PasswordWatcher::readingDone, this, &ImapPage::slotSetPassword);
+    connect(m_parent, &SettingsDialog::reloadPasswordsRequested, this, [this]() {
+        imapPass->clear();
+        m_pwWatcher->reloadPassword();
+    });
+
+    loadFromAccount();
+    updateWidgets();
+    maybeShowPortWarning();
+}
+
+/** @short Fill the widgets from the account this page belongs to */
+void ImapPage::loadFromAccount()
+{
+    auto &s = *m_accountSettings;
     using Common::SettingsNames;
     int defaultImapPort = Common::PORT_IMAPS;
 
@@ -729,13 +1244,6 @@ ImapPage::ImapPage(SettingsDialog *parent, QSettings &s): QScrollArea(parent), U
 
     imapHost->setText(s.value(SettingsNames::imapHostKey).toString());
     imapPort->setText(s.value(SettingsNames::imapPortKey, QString::number(defaultImapPort)).toString());
-    imapPort->setValidator(new QIntValidator(1, 65535, this));
-    connect(imapPort, &QLineEdit::textChanged, this, &ImapPage::maybeShowPortWarning);
-    connect(encryption, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ImapPage::maybeShowPortWarning);
-    connect(method, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ImapPage::maybeShowPortWarning);
-    connect(encryption, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ImapPage::changePort);
-    portWarning->setStyleSheet(SettingsDialog::warningStyleSheet);
-    connect(imapPass, &QLineEdit::textChanged, this, &ImapPage::updateWidgets);
     imapUser->setText(s.value(SettingsNames::imapUserKey).toString());
     processPath->setText(s.value(SettingsNames::imapProcessKey).toString());
 
@@ -743,26 +1251,15 @@ ImapPage::ImapPage(SettingsDialog *parent, QSettings &s): QScrollArea(parent), U
     imapUseSystemProxy->setChecked(s.value(SettingsNames::imapUseSystemProxy, true).toBool());
     imapNeedsNetwork->setChecked(s.value(SettingsNames::imapNeedsNetwork, true).toBool());
     imapIdleRenewal->setValue(s.value(SettingsNames::imapIdleRenewal, QVariant(29)).toInt());
-    imapNumberRefreshInterval->setValue(m_parent->imapAccess()->numberRefreshInterval());
+    imapNumberRefreshInterval->setValue(m_account->numberRefreshInterval());
     accountIcon->setText(s.value(SettingsNames::imapAccountIcon).toString());
     archiveFolderName->setText(s.value(SettingsNames::imapArchiveFolderName).toString().isEmpty() ?
         SettingsNames::imapDefaultArchiveFolderName : s.value(SettingsNames::imapArchiveFolderName).toString());
+    // Which version information this account reveals to its server, so it belongs
+    // here rather than among the application-wide options it used to sit in
+    revealTrojitaVersions->setChecked(s.value(SettingsNames::interopRevealVersions, QVariant(true)).toBool());
 
     m_imapPort = s.value(SettingsNames::imapPortKey, QString::number(defaultImapPort)).value<quint16>();
-
-    connect(method, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ImapPage::updateWidgets);
-
-    // FIXME: use another account-id
-    m_pwWatcher = m_parent->imapAccess()->passwordWatcher();
-    connect(m_pwWatcher, &UiUtils::PasswordWatcher::stateChanged, this, &ImapPage::updateWidgets);
-    connect(m_pwWatcher, &UiUtils::PasswordWatcher::savingFailed, this, &ImapPage::saved);
-    connect(m_pwWatcher, &UiUtils::PasswordWatcher::savingDone, this, &ImapPage::saved);
-    connect(m_pwWatcher, &UiUtils::PasswordWatcher::readingDone, this, &ImapPage::slotSetPassword);
-    connect(m_parent, &SettingsDialog::reloadPasswordsRequested, imapPass, &QLineEdit::clear);
-    connect(m_parent, &SettingsDialog::reloadPasswordsRequested, m_pwWatcher, &UiUtils::PasswordWatcher::reloadPassword);
-
-    updateWidgets();
-    maybeShowPortWarning();
 }
 
 void ImapPage::slotSetPassword()
@@ -841,8 +1338,11 @@ void ImapPage::updateWidgets()
     emit widgetsUpdated();
 }
 
-void ImapPage::save(QSettings &s)
+void ImapPage::save(QSettings &)
 {
+    // Everything on this page belongs to the account, not to the application
+    auto &s = *m_accountSettings;
+
     using Common::SettingsNames;
     if (s.value(SettingsNames::imapHostKey) != imapHost->text()) {
         s.remove(Common::SettingsNames::imapSslPemPubKey);
@@ -877,7 +1377,9 @@ void ImapPage::save(QSettings &s)
     s.setValue(SettingsNames::imapBlacklistedCapabilities, imapCapabilitiesBlacklist->text().split(QStringLiteral(" ")));
     s.setValue(SettingsNames::imapNeedsNetwork, imapNeedsNetwork->isChecked());
     s.setValue(SettingsNames::imapIdleRenewal, imapIdleRenewal->value());
-    m_parent->imapAccess()->setNumberRefreshInterval(imapNumberRefreshInterval->value());
+    s.setValue(SettingsNames::interopRevealVersions, revealTrojitaVersions->isChecked());
+    // The account this page belongs to, not whichever one the window happens to show
+    m_account->setNumberRefreshInterval(imapNumberRefreshInterval->value());
 
     s.setValue(SettingsNames::imapAccountIcon, accountIcon->text().isEmpty() ? QVariant() : QVariant(accountIcon->text()));
     s.setValue(SettingsNames::imapArchiveFolderName, archiveFolderName->text());
@@ -944,11 +1446,24 @@ bool ImapPage::passwordFailures(QString &message) const
 }
 
 
-CachePage::CachePage(QWidget *parent, QSettings &s): QScrollArea(parent), Ui_CachePage()
+CachePage::CachePage(QWidget *parent, Imap::ImapAccess *account): QScrollArea(parent), Ui_CachePage(),
+    m_accountSettings(account->settings())
 {
+    Q_ASSERT(account);
     Ui_CachePage::setupUi(this);
 
+    loadFromAccount();
+
+    connect(offlineNope, &QAbstractButton::clicked, this, &CachePage::updateWidgets);
+    connect(offlineXDays, &QAbstractButton::clicked, this, &CachePage::updateWidgets);
+    connect(offlineEverything, &QAbstractButton::clicked, this, &CachePage::updateWidgets);
+}
+
+/** @short Fill the widgets from the account this page belongs to */
+void CachePage::loadFromAccount()
+{
     using Common::SettingsNames;
+    auto &s = *m_accountSettings;
 
     QString val = s.value(SettingsNames::cacheOfflineKey).toString();
     if (val == SettingsNames::cacheOfflineAll) {
@@ -971,10 +1486,6 @@ CachePage::CachePage(QWidget *parent, QSettings &s): QScrollArea(parent), Ui_Cac
     }
 
     updateWidgets();
-
-    connect(offlineNope, &QAbstractButton::clicked, this, &CachePage::updateWidgets);
-    connect(offlineXDays, &QAbstractButton::clicked, this, &CachePage::updateWidgets);
-    connect(offlineEverything, &QAbstractButton::clicked, this, &CachePage::updateWidgets);
 }
 
 void CachePage::updateWidgets()
@@ -983,8 +1494,11 @@ void CachePage::updateWidgets()
     emit widgetsUpdated();
 }
 
-void CachePage::save(QSettings &s)
+void CachePage::save(QSettings &)
 {
+    // Everything on this page belongs to the account, not to the application
+    auto &s = *m_accountSettings;
+
     using Common::SettingsNames;
 
     if (offlineEverything->isChecked())
@@ -1024,15 +1538,12 @@ bool CachePage::passwordFailures(QString &message) const
     return false;
 }
 
-OutgoingPage::OutgoingPage(SettingsDialog *parent, QSettings &s): QScrollArea(parent), Ui_OutgoingPage(), m_parent(parent)
+OutgoingPage::OutgoingPage(SettingsDialog *parent, Imap::ImapAccess *account)
+    : QScrollArea(parent), Ui_OutgoingPage(), m_parent(parent)
 {
+    Q_ASSERT(account);
     using Common::SettingsNames;
     Ui_OutgoingPage::setupUi(this);
-    // FIXME: use another account-id at some point in future
-    //        we are now using the profile to avoid overwriting passwords of
-    //        other profiles in secure storage
-    QString profileName = QString::fromUtf8(qgetenv("TROJITA_PROFILE"));
-    m_smtpAccountSettings = new MSA::Account(this, &s, profileName);
 
     portWarningLabel->setStyleSheet(SettingsDialog::warningStyleSheet);
 
@@ -1045,35 +1556,45 @@ OutgoingPage::OutgoingPage(SettingsDialog *parent, QSettings &s): QScrollArea(pa
     encryption->insertItem(SSMTP, tr("Force encryption (TLS)"));
     encryption->setCurrentIndex(SSMTP);
 
+    // These follow the widgets rather than the account, so they are wired once
     connect(method, static_cast<void (QComboBox::*)(const int)>(&QComboBox::currentIndexChanged), this, &OutgoingPage::slotSetSubmissionMethod);
     connect(encryption, static_cast<void (QComboBox::*)(const int)>(&QComboBox::currentIndexChanged), this, &OutgoingPage::slotSetSubmissionMethod);
-
-    connect(m_smtpAccountSettings, &MSA::Account::submissionMethodChanged, this, &OutgoingPage::updateWidgets);
-    connect(m_smtpAccountSettings, &MSA::Account::saveToImapChanged, this, &OutgoingPage::updateWidgets);
-    connect(m_smtpAccountSettings, &MSA::Account::authenticateEnabledChanged, this, &OutgoingPage::updateWidgets);
-    connect(m_smtpAccountSettings, &MSA::Account::reuseImapAuthenticationChanged, this, &OutgoingPage::updateWidgets);
     connect(smtpPass, &QLineEdit::textChanged, this, &OutgoingPage::updateWidgets);
-    connect(smtpHost, &LineEdit::textEditingFinished, m_smtpAccountSettings, &MSA::Account::setServer);
-    connect(smtpUser, &LineEdit::textEditingFinished, m_smtpAccountSettings, &MSA::Account::setUsername);
     connect(smtpPort, &LineEdit::textEditingFinished, this, &OutgoingPage::setPortByText);
-    connect(m_smtpAccountSettings, &MSA::Account::showPortWarning, this, &OutgoingPage::showPortWarning);
-    connect(smtpAuth, &QAbstractButton::toggled, m_smtpAccountSettings, &MSA::Account::setAuthenticateEnabled);
-    connect(smtpAuthReuseImapCreds, &QAbstractButton::toggled, m_smtpAccountSettings, &MSA::Account::setReuseImapAuthentication);
-    connect(saveToImap, &QAbstractButton::toggled, m_smtpAccountSettings, &MSA::Account::setSaveToImap);
-    connect(saveFolderName, &LineEdit::textEditingFinished, m_smtpAccountSettings, &MSA::Account::setSentMailboxName);
-    connect(smtpBurl, &QAbstractButton::toggled, m_smtpAccountSettings, &MSA::Account::setUseBurl);
-    connect(sendmail, &LineEdit::textEditingFinished, m_smtpAccountSettings, &MSA::Account::setPathToSendmail);
+
+    const QString accountId = account->settings()->accountId();
+
+    // The SMTP settings and the password watcher belong to this one account, for as
+    // long as this page exists
+    m_smtpAccountSettings = new MSA::Account(this, account->settings()->globalSettings(), accountId);
+    auto *ctx = this;
+
+    connect(m_smtpAccountSettings, &MSA::Account::submissionMethodChanged, ctx, [this]() { updateWidgets(); });
+    connect(m_smtpAccountSettings, &MSA::Account::saveToImapChanged, ctx, [this]() { updateWidgets(); });
+    connect(m_smtpAccountSettings, &MSA::Account::authenticateEnabledChanged, ctx, [this]() { updateWidgets(); });
+    connect(m_smtpAccountSettings, &MSA::Account::reuseImapAuthenticationChanged, ctx, [this]() { updateWidgets(); });
+    connect(m_smtpAccountSettings, &MSA::Account::showPortWarning, ctx, [this](const QString &w) { showPortWarning(w); });
+    connect(smtpHost, &LineEdit::textEditingFinished, ctx, [this](const QString &v) { m_smtpAccountSettings->setServer(v); });
+    connect(smtpUser, &LineEdit::textEditingFinished, ctx, [this](const QString &v) { m_smtpAccountSettings->setUsername(v); });
+    connect(smtpAuth, &QAbstractButton::toggled, ctx, [this](bool v) { m_smtpAccountSettings->setAuthenticateEnabled(v); });
+    connect(smtpAuthReuseImapCreds, &QAbstractButton::toggled, ctx, [this](bool v) { m_smtpAccountSettings->setReuseImapAuthentication(v); });
+    connect(saveToImap, &QAbstractButton::toggled, ctx, [this](bool v) { m_smtpAccountSettings->setSaveToImap(v); });
+    connect(saveFolderName, &LineEdit::textEditingFinished, ctx, [this](const QString &v) { m_smtpAccountSettings->setSentMailboxName(v); });
+    connect(smtpBurl, &QAbstractButton::toggled, ctx, [this](bool v) { m_smtpAccountSettings->setUseBurl(v); });
+    connect(sendmail, &LineEdit::textEditingFinished, ctx, [this](const QString &v) { m_smtpAccountSettings->setPathToSendmail(v); });
 
     m_pwWatcher = new UiUtils::PasswordWatcher(this, m_parent->pluginManager(),
-                                               profileName.isEmpty() ? QStringLiteral("account-0") : profileName,
-                                               QStringLiteral("smtp"));
-    connect(m_pwWatcher, &UiUtils::PasswordWatcher::stateChanged, this, &OutgoingPage::updateWidgets);
-    connect(m_pwWatcher, &UiUtils::PasswordWatcher::savingFailed, this, &OutgoingPage::saved);
-    connect(m_pwWatcher, &UiUtils::PasswordWatcher::savingDone, this, &OutgoingPage::saved);
-    connect(m_pwWatcher, &UiUtils::PasswordWatcher::readingDone, this, &OutgoingPage::slotSetPassword);
-    connect(m_parent, &SettingsDialog::reloadPasswordsRequested, smtpPass, &QLineEdit::clear);
-    connect(m_parent, &SettingsDialog::reloadPasswordsRequested, m_pwWatcher, &UiUtils::PasswordWatcher::reloadPassword);
+                                               accountId, QStringLiteral("smtp"));
+    connect(m_pwWatcher, &UiUtils::PasswordWatcher::stateChanged, ctx, [this]() { updateWidgets(); });
+    connect(m_pwWatcher, &UiUtils::PasswordWatcher::savingFailed, ctx, [this]() { emit saved(); });
+    connect(m_pwWatcher, &UiUtils::PasswordWatcher::savingDone, ctx, [this]() { emit saved(); });
+    connect(m_pwWatcher, &UiUtils::PasswordWatcher::readingDone, ctx, [this]() { slotSetPassword(); });
+    connect(m_parent, &SettingsDialog::reloadPasswordsRequested, ctx, [this]() {
+        smtpPass->clear();
+        m_pwWatcher->reloadPassword();
+    });
 
+    smtpPass->clear();
     updateWidgets();
 }
 

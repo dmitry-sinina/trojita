@@ -151,7 +151,8 @@ private:
     bool wasEverEdited, wasEverUpdated;
 };
 
-ComposeWidget::ComposeWidget(MainWindow *mainWindow, std::shared_ptr<Composer::AbstractComposer> messageComposer, MSA::MSAFactory *msaFactory)
+ComposeWidget::ComposeWidget(MainWindow *mainWindow, Imap::ImapAccess *account,
+                             std::shared_ptr<Composer::AbstractComposer> messageComposer, MSA::MSAFactory *msaFactory)
     : QWidget(nullptr, Qt::Window)
     , ui(new Ui::ComposeWidget)
     , m_maxVisibleRecipients(MIN_MAX_VISIBLE_RECIPIENTS)
@@ -162,6 +163,7 @@ ComposeWidget::ComposeWidget(MainWindow *mainWindow, std::shared_ptr<Composer::A
     , m_appendUid(0)
     , m_genUrlAuthReceived(false)
     , m_mainWindow(mainWindow)
+    , m_account(account)
     , m_settings(mainWindow->settings())
     , m_composer(messageComposer)
     , m_submission(nullptr)
@@ -177,9 +179,12 @@ ComposeWidget::ComposeWidget(MainWindow *mainWindow, std::shared_ptr<Composer::A
 
     Q_ASSERT(m_mainWindow);
     m_mainWindow->registerComposeWindow(this);
-    QString profileName = QString::fromUtf8(qgetenv("TROJITA_PROFILE"));
-    QString accountId = profileName.isEmpty() ? QStringLiteral("account-0") : profileName;
-    m_submission = new Composer::Submission(this, m_composer, m_mainWindow->imapModel(), msaFactory, accountId);
+    // The account's own id, so the SMTP password is looked up under the right one.
+    // This used to come from TROJITA_PROFILE, which with several accounts always
+    // named the first.
+    m_submission = new Composer::Submission(this, m_composer,
+                                            qobject_cast<Imap::Mailbox::Model *>(m_account->imapModel()),
+                                            msaFactory, m_account->settings()->accountId());
     connect(m_submission, &Composer::Submission::succeeded, this, &ComposeWidget::sent);
     connect(m_submission, &Composer::Submission::failed, this, &ComposeWidget::gotError);
     connect(m_submission, &Composer::Submission::failed, this, [this](const QString& message) {
@@ -190,7 +195,7 @@ ComposeWidget::ComposeWidget(MainWindow *mainWindow, std::shared_ptr<Composer::A
     ui->setupUi(this);
 
     if (interactiveComposer()) {
-        interactiveComposer()->setReportTrojitaVersions(m_settings->value(Common::SettingsNames::interopRevealVersions, true).toBool());
+        interactiveComposer()->setReportTrojitaVersions(m_account->settings()->value(Common::SettingsNames::interopRevealVersions, true).toBool());
         ui->attachmentsView->setComposer(interactiveComposer());
     }
 
@@ -312,8 +317,12 @@ ComposeWidget::ComposeWidget(MainWindow *mainWindow, std::shared_ptr<Composer::A
     updateWindowTitle();
 
     FromAddressProxyModel *proxy = new FromAddressProxyModel(this);
-    proxy->setSourceModel(m_mainWindow->senderIdentitiesModel());
+    // Every account's identities, so choosing a From address is what selects the
+    // account the message goes out through
+    proxy->setSourceModel(m_mainWindow->allSenderIdentities());
     ui->sender->setModel(proxy);
+    connect(ui->sender, static_cast<void (QComboBox::*)(const int)>(&QComboBox::currentIndexChanged),
+            this, &ComposeWidget::slotSenderIdentityChanged);
 
     connect(ui->sender, static_cast<void (QComboBox::*)(const int)>(&QComboBox::currentIndexChanged), this, &ComposeWidget::slotUpdateSignature);
     connect(ui->sender, &QComboBox::editTextChanged, this, &ComposeWidget::setMessageUpdated);
@@ -413,12 +422,15 @@ void ComposeWidget::placeOnMainWindow()
 /** @short Create a blank composer window */
 ComposeWidget *ComposeWidget::createBlank(MainWindow *mainWindow)
 {
-    MSA::MSAFactory *msaFactory = mainWindow->msaFactory();
+    auto *account = mainWindow->imapAccess();
+    if (!account)
+        return nullptr; // nothing configured to send from
+    MSA::MSAFactory *msaFactory = mainWindow->msaFactory(account);
     if (!msaFactory)
         return nullptr;
 
     auto composer = std::make_shared<Composer::MessageComposer>(mainWindow->imapModel());
-    ComposeWidget *w = new ComposeWidget(mainWindow, composer, msaFactory);
+    ComposeWidget *w = new ComposeWidget(mainWindow, account, composer, msaFactory);
     w->placeOnMainWindow();
     w->show();
     return w;
@@ -427,12 +439,15 @@ ComposeWidget *ComposeWidget::createBlank(MainWindow *mainWindow)
 /** @short Load a draft in composer window */
 ComposeWidget *ComposeWidget::createDraft(MainWindow *mainWindow, const QString &path)
 {
-    MSA::MSAFactory *msaFactory = mainWindow->msaFactory();
+    auto *account = mainWindow->imapAccess();
+    if (!account)
+        return nullptr; // nothing configured to send from
+    MSA::MSAFactory *msaFactory = mainWindow->msaFactory(account);
     if (!msaFactory)
         return nullptr;
 
     auto composer = std::make_shared<Composer::MessageComposer>(mainWindow->imapModel());
-    ComposeWidget *w = new ComposeWidget(mainWindow, composer, msaFactory);
+    ComposeWidget *w = new ComposeWidget(mainWindow, account, composer, msaFactory);
     w->loadDraft(path);
     w->placeOnMainWindow();
     w->show();
@@ -442,12 +457,15 @@ ComposeWidget *ComposeWidget::createDraft(MainWindow *mainWindow, const QString 
 /** @short Create a composer window with data from a URL */
 ComposeWidget *ComposeWidget::createFromUrl(MainWindow *mainWindow, const QUrl &url)
 {
-    MSA::MSAFactory *msaFactory = mainWindow->msaFactory();
+    auto *account = mainWindow->imapAccess();
+    if (!account)
+        return nullptr; // nothing configured to send from
+    MSA::MSAFactory *msaFactory = mainWindow->msaFactory(account);
     if (!msaFactory)
         return nullptr;
 
     auto composer = std::make_shared<Composer::MessageComposer>(mainWindow->imapModel());
-    ComposeWidget *w = new ComposeWidget(mainWindow, composer, msaFactory);
+    ComposeWidget *w = new ComposeWidget(mainWindow, account, composer, msaFactory);
     InhibitComposerDirtying inhibitor(w);
     QString subject;
     QString body;
@@ -493,12 +511,15 @@ ComposeWidget *ComposeWidget::createReply(MainWindow *mainWindow, const Composer
                                           const QList<QPair<Composer::RecipientKind, QString> > &recipients, const QString &subject,
                                           const QString &body, const QList<QByteArray> &inReplyTo, const QList<QByteArray> &references)
 {
-    MSA::MSAFactory *msaFactory = mainWindow->msaFactory();
+    auto *account = mainWindow->imapAccess();
+    if (!account)
+        return nullptr; // nothing configured to send from
+    MSA::MSAFactory *msaFactory = mainWindow->msaFactory(account);
     if (!msaFactory)
         return nullptr;
 
     auto composer = std::make_shared<Composer::MessageComposer>(mainWindow->imapModel());
-    ComposeWidget *w = new ComposeWidget(mainWindow, composer, msaFactory);
+    ComposeWidget *w = new ComposeWidget(mainWindow, account, composer, msaFactory);
     InhibitComposerDirtying inhibitor(w);
     w->setResponseData(recipients, subject, body, inReplyTo, references, replyingToMessage);
     bool ok = w->setReplyMode(mode);
@@ -530,12 +551,15 @@ ComposeWidget *ComposeWidget::createReply(MainWindow *mainWindow, const Composer
 ComposeWidget *ComposeWidget::createForward(MainWindow *mainWindow, const Composer::ForwardMode mode, const QModelIndex &forwardingMessage,
                                     const QString &subject, const QList<QByteArray> &inReplyTo, const QList<QByteArray> &references)
 {
-    MSA::MSAFactory *msaFactory = mainWindow->msaFactory();
+    auto *account = mainWindow->imapAccess();
+    if (!account)
+        return nullptr; // nothing configured to send from
+    MSA::MSAFactory *msaFactory = mainWindow->msaFactory(account);
     if (!msaFactory)
         return nullptr;
 
     auto composer = std::make_shared<Composer::MessageComposer>(mainWindow->imapModel());
-    ComposeWidget *w = new ComposeWidget(mainWindow, composer, msaFactory);
+    ComposeWidget *w = new ComposeWidget(mainWindow, account, composer, msaFactory);
     InhibitComposerDirtying inhibitor(w);
     w->setResponseData(QList<QPair<Composer::RecipientKind, QString>>(), subject, QString(), inReplyTo, references, QModelIndex());
     // We don't need to expose any UI here, but we want the in-reply-to and references information to be carried with this message
@@ -552,12 +576,15 @@ ComposeWidget *ComposeWidget::createForward(MainWindow *mainWindow, const Compos
 ComposeWidget *ComposeWidget::createFromReadOnly(MainWindow *mainWindow, const QModelIndex &messageRoot,
                                                  const QList<QPair<Composer::RecipientKind, QString>>& recipients)
 {
-    MSA::MSAFactory *msaFactory = mainWindow->msaFactory();
+    auto *account = mainWindow->imapAccess();
+    if (!account)
+        return nullptr; // nothing configured to send from
+    MSA::MSAFactory *msaFactory = mainWindow->msaFactory(account);
     if (!msaFactory)
         return nullptr;
 
     auto composer = std::make_shared<Composer::ExistingMessageComposer>(messageRoot);
-    ComposeWidget *w = new ComposeWidget(mainWindow, composer, msaFactory);
+    ComposeWidget *w = new ComposeWidget(mainWindow, account, composer, msaFactory);
 
     for (int i = 0; i < recipients.size(); ++i) {
         w->addRecipient(i, recipients[i].first, recipients[i].second);
@@ -642,7 +669,7 @@ void ComposeWidget::markReplyModeHandpicked()
 
 void ComposeWidget::passwordRequested(const QString &user, const QString &host)
 {
-    if (m_settings->value(Common::SettingsNames::smtpAuthReuseImapCredsKey, false).toBool()) {
+    if (m_account->settings()->value(Common::SettingsNames::smtpAuthReuseImapCredsKey, false).toBool()) {
         auto password = qobject_cast<const Imap::Mailbox::Model*>(m_mainWindow->imapAccess()->imapModel())->imapPassword();
         if (password.isNull()) {
             // This can happen for example when we've always been offline since the last profile change,
@@ -849,16 +876,16 @@ void ComposeWidget::send()
         return;
     }
 
-    const bool reuseImapCreds = m_settings->value(Common::SettingsNames::smtpAuthReuseImapCredsKey, false).toBool();
-    m_submission->setImapOptions(m_settings->value(Common::SettingsNames::composerSaveToImapKey, true).toBool(),
-                                 m_settings->value(Common::SettingsNames::composerImapSentKey, QStringLiteral("Sent")).toString(),
-                                 m_settings->value(Common::SettingsNames::imapHostKey).toString(),
-                                 m_settings->value(Common::SettingsNames::imapUserKey).toString(),
-                                 m_settings->value(Common::SettingsNames::msaMethodKey).toString() == Common::SettingsNames::methodImapSendmail);
-    m_submission->setSmtpOptions(m_settings->value(Common::SettingsNames::smtpUseBurlKey, false).toBool(),
+    const bool reuseImapCreds = m_account->settings()->value(Common::SettingsNames::smtpAuthReuseImapCredsKey, false).toBool();
+    m_submission->setImapOptions(m_account->settings()->value(Common::SettingsNames::composerSaveToImapKey, true).toBool(),
+                                 m_account->settings()->value(Common::SettingsNames::composerImapSentKey, QStringLiteral("Sent")).toString(),
+                                 m_account->settings()->value(Common::SettingsNames::imapHostKey).toString(),
+                                 m_account->settings()->value(Common::SettingsNames::imapUserKey).toString(),
+                                 m_account->settings()->value(Common::SettingsNames::msaMethodKey).toString() == Common::SettingsNames::methodImapSendmail);
+    m_submission->setSmtpOptions(m_account->settings()->value(Common::SettingsNames::smtpUseBurlKey, false).toBool(),
                                  reuseImapCreds ?
                                      m_mainWindow->imapAccess()->username() :
-                                     m_settings->value(Common::SettingsNames::smtpUserKey).toString());
+                                     m_account->settings()->value(Common::SettingsNames::smtpUserKey).toString());
 
     ProgressPopUp *progress = new ProgressPopUp();
     OverlayWidget *overlay = new OverlayWidget(progress, this);
@@ -928,16 +955,16 @@ void ComposeWidget::setResponseData(const QList<QPair<Composer::RecipientKind, Q
         // Enable only those Reply Modes that are applicable to the message to be replied
         Composer::RecipientList dummy;
         m_actionReplyModePrivate->setEnabled(Composer::Util::replyRecipientList(Composer::REPLY_PRIVATE,
-                                                                                m_mainWindow->senderIdentitiesModel(),
+                                                                                m_mainWindow->senderIdentitiesModel(m_account->settings()->accountId()),
                                                                                 m_replyingToMessage, dummy));
         m_actionReplyModeAllButMe->setEnabled(Composer::Util::replyRecipientList(Composer::REPLY_ALL_BUT_ME,
-                                                                                 m_mainWindow->senderIdentitiesModel(),
+                                                                                 m_mainWindow->senderIdentitiesModel(m_account->settings()->accountId()),
                                                                                  m_replyingToMessage, dummy));
         m_actionReplyModeAll->setEnabled(Composer::Util::replyRecipientList(Composer::REPLY_ALL,
-                                                                            m_mainWindow->senderIdentitiesModel(),
+                                                                            m_mainWindow->senderIdentitiesModel(m_account->settings()->accountId()),
                                                                             m_replyingToMessage, dummy));
         m_actionReplyModeList->setEnabled(Composer::Util::replyRecipientList(Composer::REPLY_LIST,
-                                                                             m_mainWindow->senderIdentitiesModel(),
+                                                                             m_mainWindow->senderIdentitiesModel(m_account->settings()->accountId()),
                                                                              m_replyingToMessage, dummy));
     } else {
         m_markButton->hide();
@@ -947,9 +974,9 @@ void ComposeWidget::setResponseData(const QList<QPair<Composer::RecipientKind, Q
     }
 
     int row = -1;
-    bool ok = Composer::Util::chooseSenderIdentityForReply(m_mainWindow->senderIdentitiesModel(), replyingToMessage, row);
+    bool ok = Composer::Util::chooseSenderIdentityForReply(m_mainWindow->senderIdentitiesModel(m_account->settings()->accountId()), replyingToMessage, row);
     if (ok) {
-        Q_ASSERT(row >= 0 && row < m_mainWindow->senderIdentitiesModel()->rowCount());
+        Q_ASSERT(row >= 0 && row < m_mainWindow->senderIdentitiesModel(m_account->settings()->accountId())->rowCount());
         ui->sender->setCurrentIndex(row);
     }
 
@@ -1631,6 +1658,45 @@ void ComposeWidget::slotAttachFiles(QList<QUrl> urls)
     }
 }
 
+/** @short Follow the chosen identity to the account which owns it
+
+Identities belong to an account, so picking a From address is what says where the
+message goes out. Rebuilding the Submission is the honest way to move: it holds the
+IMAP model and the MSA factory from construction and has no setters for either.
+*/
+void ComposeWidget::slotSenderIdentityChanged()
+{
+    auto *proxy = qobject_cast<QAbstractProxyModel *>(ui->sender->model());
+    if (!proxy)
+        return;
+    const QModelIndex chosen = proxy->mapToSource(
+                proxy->index(ui->sender->currentIndex(), 0));
+    auto *account = m_mainWindow->accountForIdentity(chosen);
+    if (!account || account == m_account)
+        return;
+
+    MSA::MSAFactory *msaFactory = m_mainWindow->msaFactory(account);
+    if (!msaFactory) {
+        // Nothing configured to send with; stay where we are rather than silently
+        // leaving the composer unable to send at all
+        return;
+    }
+
+    m_account = account;
+    delete m_submission;
+    m_submission = new Composer::Submission(this, m_composer,
+                                            qobject_cast<Imap::Mailbox::Model *>(m_account->imapModel()),
+                                            msaFactory, m_account->settings()->accountId());
+    connect(m_submission, &Composer::Submission::succeeded, this, &ComposeWidget::sent);
+    connect(m_submission, &Composer::Submission::failed, this, &ComposeWidget::gotError);
+    connect(m_submission, &Composer::Submission::failed, this, [this](const QString &message) {
+        emit logged(Common::LogKind::LOG_SUBMISSION, QStringLiteral("ComposeWidget"), message);
+    });
+    connect(m_submission, &Composer::Submission::logged, this, &ComposeWidget::logged);
+    connect(m_submission, &Composer::Submission::passwordRequested, this,
+            &ComposeWidget::passwordRequested, Qt::QueuedConnection);
+}
+
 void ComposeWidget::slotUpdateSignature()
 {
     InhibitComposerDirtying inhibitor(this);
@@ -1661,7 +1727,7 @@ bool ComposeWidget::setReplyMode(const Composer::ReplyMode mode)
 
     // Determine the new list of recipients
     Composer::RecipientList list;
-    if (!Composer::Util::replyRecipientList(mode, m_mainWindow->senderIdentitiesModel(),
+    if (!Composer::Util::replyRecipientList(mode, m_mainWindow->senderIdentitiesModel(m_account->settings()->accountId()),
                                             m_replyingToMessage, list)) {
         return false;
     }

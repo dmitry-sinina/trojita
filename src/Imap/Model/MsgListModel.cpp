@@ -343,6 +343,8 @@ QMimeData *MsgListModel::mimeData(const QModelIndexList &indexes) const
     TreeItemMailbox *mailbox = dynamic_cast<TreeItemMailbox *>(Model::realTreeItem(
                                    indexes.front())->parent()->parent());
     Q_ASSERT(mailbox);
+    // The account id comes first; see mimeDataForDragAndDrop() in DragAndDrop.cpp
+    stream << static_cast<const Model *>(sourceModel())->accountId();
     stream << mailbox->mailbox() << mailbox->syncState.uidValidity();
 
     QList<uint> uids;

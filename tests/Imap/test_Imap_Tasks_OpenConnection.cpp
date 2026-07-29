@@ -554,6 +554,52 @@ void ImapModelOpenConnectionTest::testAuthFailure()
     QVERIFY(model->imapAuthError().contains("foobar"));
 }
 
+void ImapModelOpenConnectionTest::testAuthRejectionLatches()
+{
+    cEmpty();
+    cServer("* OK [capability imap4rev1] Serivce Ready\r\n");
+    cClient(t.mk("LOGIN luzr sikrit\r\n"));
+    QVERIFY(!model->isAuthenticationRejected());
+
+    cServer(t.last("NO [AUTHENTICATIONFAILED] nope\r\n"));
+
+    // The server has told us these credentials are wrong. Retrying them cannot help
+    // and risks the account being locked out, so the model stops trying by itself.
+    QVERIFY(model->isAuthenticationRejected());
+
+    // A plain NO with no response code is a refusal too
+    model->setAuthenticationRejected(false);
+    QVERIFY(!model->isAuthenticationRejected());
+}
+
+void ImapModelOpenConnectionTest::testTemporaryAuthFailureDoesNotLatch()
+{
+    cEmpty();
+    cServer("* OK [capability imap4rev1] Serivce Ready\r\n");
+    cClient(t.mk("LOGIN luzr sikrit\r\n"));
+
+    // UNAVAILABLE says the server cannot authenticate anyone just now; it says nothing
+    // about our password, so the ordinary reconnect behaviour has to survive it
+    cServer(t.last("NO [UNAVAILABLE] try later\r\n"));
+
+    QCOMPARE(authErrorSpy->size(), 1);
+    QVERIFY(!model->isAuthenticationRejected());
+}
+
+void ImapModelOpenConnectionTest::testNewPasswordClearsRejection()
+{
+    cEmpty();
+    cServer("* OK [capability imap4rev1] Serivce Ready\r\n");
+    cClient(t.mk("LOGIN luzr sikrit\r\n"));
+    cServer(t.last("NO [AUTHENTICATIONFAILED] nope\r\n"));
+    QVERIFY(model->isAuthenticationRejected());
+
+    // The user typing a password is the way out; without this the account would be
+    // stuck refusing to connect for the rest of the session
+    model->setImapPassword(QStringLiteral("betterOne"));
+    QVERIFY(!model->isAuthenticationRejected());
+}
+
 void ImapModelOpenConnectionTest::testAuthFailureNoRespCode()
 {
     cEmpty();

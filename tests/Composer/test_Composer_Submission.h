@@ -63,6 +63,8 @@ private slots:
     void testForwardingNormal();
     void testReplyingToRemoved();
     void testForwardingDeletedWhileFetching();
+    /** @short A drop whose payload came from a different account must be refused */
+    void testDropFromAnotherAccountRejected();
     void init() override;
     void cleanup() override;
 

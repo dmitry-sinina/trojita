@@ -33,6 +33,7 @@
 #include "Imap/Model/ItemRoles.h"
 #include "Imap/Model/MailboxTree.h"
 #include "Imap/Model/Model.h"
+#include "Imap/Model/Utils.h"
 #include "Imap/Network/MsgPartNetAccessManager.h"
 #include "UiUtils/Formatting.h"
 
@@ -341,7 +342,7 @@ void ImapMessageAttachmentItem::preload() const
 
 void ImapMessageAttachmentItem::asDroppableMimeData(QDataStream &stream) const
 {
-    stream << ATTACHMENT_IMAP_MESSAGE << index.data(RoleMailboxName).toString() <<
+    stream << ATTACHMENT_IMAP_MESSAGE << Imap::accountIdOfIndex(index) << index.data(RoleMailboxName).toString() <<
               index.data(RoleMailboxUidValidity).toUInt() << (QList<uint>() <<index.data(RoleMessageUid).toUInt());
 }
 
@@ -457,7 +458,8 @@ void ImapPartAttachmentItem::preload() const
 void ImapPartAttachmentItem::asDroppableMimeData(QDataStream &stream) const
 {
     Q_ASSERT(index.isValid());
-    stream << ATTACHMENT_IMAP_PART << index.data(RoleMailboxName).toString() << index.data(RoleMailboxUidValidity).toUInt() <<
+    stream << ATTACHMENT_IMAP_PART << Imap::accountIdOfIndex(index) << index.data(RoleMailboxName).toString() <<
+              index.data(RoleMailboxUidValidity).toUInt() <<
               index.data(RoleMessageUid).toUInt() << index.data(RolePartPathToPart).toString();
 }
 

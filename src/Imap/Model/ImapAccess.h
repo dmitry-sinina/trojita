@@ -23,9 +23,12 @@
 #ifndef TROJITA_IMAPACCESS_H
 #define TROJITA_IMAPACCESS_H
 
+#include <memory>
+
 #include <QObject>
 #include <QSslError>
 
+#include "Common/AccountSettings.h"
 #include "Common/ConnectionMethod.h"
 #include "Common/Logging.h"
 #include "Imap/Model/NetworkPolicy.h"
@@ -105,6 +108,20 @@ public:
 
     QString accountName() const;
 
+    /** @short This account's slice of the settings, for code which configures it */
+    Common::AccountSettings *settings() const;
+
+    /** @short Directory holding this account's on-disk cache */
+    QString cacheDirectory() const;
+
+    /** @short Has the server refused this account's credentials?
+
+    While set, nothing reconnects on its own -- see Model::isAuthenticationRejected().
+    */
+    bool isAuthenticationRejected() const;
+    /** @short Clear the refusal and try again, at the user's explicit request */
+    Q_INVOKABLE void reconnect();
+
     QString accountIconName() const;
     void setAccountIconName(const QString &iconName);
 
@@ -154,7 +171,12 @@ private slots:
     void desiredNetworkPolicyChanged(const Imap::Mailbox::NetworkPolicy policy);
 
 private:
-    QSettings *m_settings;
+    /** @short This account's own slice of the settings; see Common::AccountSettings
+
+    Named m_settings and shaped like a QSettings on purpose: every access site here
+    reads exactly as it did when the whole configuration was global.
+    */
+    std::unique_ptr<Common::AccountSettings> m_settings;
     Imap::Mailbox::Model *m_imapModel;
     Imap::Mailbox::MailboxModel *m_mailboxModel;
     Imap::Mailbox::SubtreeModelOfMailboxModel *m_mailboxSubtreeModel;

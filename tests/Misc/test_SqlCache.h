@@ -39,6 +39,14 @@ private Q_SLOTS:
     void initTestCase();
     void cleanupTestCase();
     void testMailboxOperation();
+    /** @short Two accounts' caches must not disturb each other
+
+    Each account opens its own SQLite file, but SQLCache::open() registers the
+    connection under the name it is given, and QSqlDatabase::addDatabase() *replaces*
+    any existing connection of that name. Sharing one name therefore left the first
+    account's prepared queries bound to a dead handle.
+    */
+    void testTwoCachesCoexist();
 
 private:
     std::shared_ptr<Imap::Mailbox::SQLCache> cache;

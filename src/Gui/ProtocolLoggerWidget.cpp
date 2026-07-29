@@ -30,6 +30,7 @@
 #include <QVBoxLayout>
 #include "ProtocolLoggerWidget.h"
 #include "Common/FileLogger.h"
+#include "Imap/Model/Model.h"
 #include "Imap/Model/Utils.h"
 
 namespace Gui {
@@ -95,7 +96,12 @@ QPlainTextEdit *ProtocolLoggerWidget::getLogger(const uint connectionId)
         // to the very first value we throw at it, which might be a
         // grey one.
         res->appendHtml(QStringLiteral("<p>&nbsp;</p>"));
-        tabs->addTab(res, tr("Connection %1").arg(connectionId));
+        const QString account = m_connectionAccounts.value(connectionId);
+        // Which account this connection belongs to matters more than its number once
+        // several of them are logging into the same widget
+        tabs->addTab(res, account.isEmpty()
+                     ? tr("Connection %1").arg(connectionId)
+                     : tr("%1: connection %2").arg(account, QString::number(connectionId)));
         logs[connectionId].widget = res;
     }
     return res;
@@ -142,9 +148,35 @@ void ProtocolLoggerWidget::hideEvent(QHideEvent *e)
     QWidget::hideEvent(e);
 }
 
+void ProtocolLoggerWidget::registerAccount(Imap::Mailbox::Model *model, const QString &accountLabel)
+{
+    Q_ASSERT(model);
+    if (!model)
+        return;
+    m_accountLabels.insert(model, accountLabel);
+    connect(model, &Imap::Mailbox::Model::logged, this, &ProtocolLoggerWidget::log);
+    connect(model, &Imap::Mailbox::Model::connectionStateChanged, this, &ProtocolLoggerWidget::onConnectionClosed);
+}
+
+void ProtocolLoggerWidget::unregisterAccount(Imap::Mailbox::Model *model)
+{
+    if (!model)
+        return;
+    disconnect(model, nullptr, this, nullptr);
+    m_accountLabels.remove(model);
+    // The connections it opened keep their tabs; they are still part of the history
+    // this widget exists to show.
+}
+
 void ProtocolLoggerWidget::log(uint connectionId, Common::LogMessage message)
 {
     using namespace Common;
+
+    if (!m_connectionAccounts.contains(connectionId)) {
+        // First time this connection says anything: remember whose it is, so the tab
+        // can be labelled when it is eventually created
+        m_connectionAccounts.insert(connectionId, m_accountLabels.value(sender()));
+    }
 
     if (m_fileLogger) {
         m_fileLogger->log(connectionId, message);

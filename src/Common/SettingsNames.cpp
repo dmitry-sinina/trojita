@@ -123,4 +123,35 @@ const QString SettingsNames::completeMessageWidgetGeometry = QStringLiteral("gui
 const QString SettingsNames::mboxDropAction = QStringLiteral("gui/mboxList.dropAction");
 const QString SettingsNames::msgViewColorScheme = QStringLiteral("gui/msgView.colorScheme");
 const QString SettingsNames::settingsVersion = QStringLiteral("settings.version");
+const QString SettingsNames::accountsGroup = QStringLiteral("accounts");
+const QString SettingsNames::accountsSchemaVersion = QStringLiteral("accounts.schemaVersion");
+const QString SettingsNames::firstAccountId = QStringLiteral("account-0");
+const QString SettingsNames::accountsList = QStringLiteral("accounts.list");
+const QString SettingsNames::accountDisplayName = QStringLiteral("displayName");
+const QString SettingsNames::accountsNextId = QStringLiteral("accounts.nextId");
+const QString SettingsNames::guiCurrentAccount = QStringLiteral("gui/currentAccount");
+
+QStringList SettingsNames::perAccountKeys()
+{
+    return QStringList()
+            // how to reach the IMAP server
+            << imapMethodKey << imapHostKey << imapPortKey << imapStartTlsKey << imapUserKey
+            << imapProcessKey << imapStartMode << imapSslPemPubKey << imapBlacklistedCapabilities
+            << imapUseSystemProxy << imapNeedsNetwork << imapNumberRefreshInterval
+            << imapAccountIcon << imapArchiveFolderName << imapIdleRenewal
+            // ...and how to send through it
+            << msaMethodKey << smtpHostKey << smtpPortKey << smtpAuthKey << smtpStartTlsKey
+            << smtpUserKey << smtpAuthReuseImapCredsKey << sendmailKey << smtpUseBurlKey
+            << composerSaveToImapKey << composerImapSentKey
+            // offline behaviour is a property of the account's cache
+            << cacheMetadataKey << cacheOfflineKey << cacheOfflineNumberDaysKey
+            << watchedFoldersKey
+            // what this account tells the server about us
+            << interopRevealVersions
+            // which of this account's mailboxes the user had unfolded; mailbox names
+            // are not unique across accounts, so this cannot stay global
+            << guiExpandedMailboxes
+            // written by the cleartext password plugin, which is not linked here
+            << QStringLiteral("imap.auth.pass") << QStringLiteral("msa.smtp.auth.pass");
+}
 }

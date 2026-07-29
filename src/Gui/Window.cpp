@@ -120,9 +120,11 @@ namespace Gui
 
     static const char * const netErrorUnseen = "net_error_unseen";
 
-MainWindow::MainWindow(QSettings *settings): QMainWindow(), m_imapAccess(nullptr), m_mainHSplitter(nullptr), m_mainVSplitter(nullptr),
+MainWindow::MainWindow(QSettings *settings): QMainWindow(), m_accountsManager(nullptr), m_imapAccess(nullptr), m_currentAccountBindings(nullptr),
+    m_accountsTreeModel(nullptr), prettyMsgListModel(nullptr),
+    m_mainHSplitter(nullptr), m_mainVSplitter(nullptr),
     m_mainStack(nullptr), m_layoutMode(LAYOUT_COMPACT), m_skipSavingOfUI(true), m_delayedStateSaving(nullptr), m_actionSortNone(nullptr),
-    m_ignoreStoredPassword(false), m_settings(settings), m_pluginManager(nullptr), m_msgActionHandler(this),m_networkErrorMessageBox(nullptr), m_trayIcon(nullptr)
+    m_settings(settings), m_pluginManager(nullptr), m_msgActionHandler(this),m_networkErrorMessageBox(nullptr), m_trayIcon(nullptr)
 {
     setAttribute(Qt::WA_AlwaysShowToolTips);
     // m_pluginManager must be created before calling createWidgets
@@ -149,13 +151,40 @@ MainWindow::MainWindow(QSettings *settings): QMainWindow(), m_imapAccess(nullptr
     // That PasswordWatcher is used by the SettingsDialog's widgets *and* by this class,
     // which means that ImapAccess has to be constructed before we go and open the settings dialog.
 
-    // FIXME: use another account-id at some point in future
-    //        we are now using the profile to avoid overwriting passwords of
-    //        other profiles in secure storage
+    // The profile name is what a configuration written before the account registry
+    // existed used as its account id, so it is what AccountsManager falls back on when
+    // there is nothing registered yet.
     QString profileName = QString::fromUtf8(qgetenv("TROJITA_PROFILE"));
-    m_imapAccess = new Imap::ImapAccess(this, m_settings, m_pluginManager, profileName);
-    connect(m_imapAccess, &Imap::ImapAccess::cacheError, this, &MainWindow::cacheError);
-    connect(m_imapAccess, &Imap::ImapAccess::checkSslPolicy, this, &MainWindow::checkSslPolicy, Qt::QueuedConnection);
+    m_accountsManager = new Imap::AccountsManager(this, m_settings, m_pluginManager, profileName);
+    // Only the first account is displayed for now; showing all of them at once is
+    // what AccountsTreeModel is for, and that is not wired up yet.
+    // Come back up on whatever account was being read last, falling back to the first
+    // if that account has since been removed
+    const QString lastShown = m_settings->value(Common::SettingsNames::guiCurrentAccount).toString();
+    m_imapAccess = m_accountsManager->accountById(lastShown);
+    if (!m_imapAccess)
+        m_imapAccess = m_accountsManager->accountAt(0);
+    // May legitimately be null: every account can be deleted, and the window then runs
+    // empty until one is added.
+    // Fires while the account is still fully alive, which is the only moment this can
+    // safely let go of it: everything below refers to models the account owns.
+    connect(m_accountsManager, &Imap::AccountsManager::accountAboutToBeRemoved,
+            this, &MainWindow::forgetAccount);
+
+    // Identities belong to the account they send through. The composer's From
+    // dropdown needs them as one flat list, which is exactly what
+    // QConcatenateTablesProxyModel is for -- unlike the mailbox tree, this one is a
+    // list, so Qt already has the model we need.
+    m_allSenderIdentities = new QConcatenateTablesProxyModel(this);
+    for (const auto &accountId : m_accountsManager->accountIds()) {
+        adoptIdentitiesOf(accountId);
+    }
+    // An account created while the application is running needs its identities model
+    // just as much as one loaded at startup; without this its Identities tab had
+    // nothing to show and nothing to save into.
+    connect(m_accountsManager, &Imap::AccountsManager::accountAdded,
+            this, &MainWindow::adoptIdentitiesOf);
+    // cacheError/checkSslPolicy are wired per account in connectAccountSignals()
 
     ShortcutHandler *shortcutHandler = new ShortcutHandler(this);
     shortcutHandler->setSettingsObject(m_settings);
@@ -170,10 +199,11 @@ MainWindow::MainWindow(QSettings *settings): QMainWindow(), m_imapAccess(nullptr
 
     Imap::migrateSettings(m_settings);
 
-    m_senderIdentities = new Composer::SenderIdentitiesModel(this);
-    m_senderIdentities->loadFromSettings(*m_settings);
 
-    if (! m_settings->contains(Common::SettingsNames::imapMethodKey)) {
+    // Only when there is an account which has never been configured -- that is a fresh
+    // install, and opening the settings is helpful. Having *no* accounts is a state the
+    // user asked for by deleting them, so leave them alone.
+    if (accountSettings() && !accountSettings()->contains(Common::SettingsNames::imapMethodKey)) {
         QTimer::singleShot(0, this, SLOT(slotShowSettings()));
     }
 
@@ -683,15 +713,48 @@ void MainWindow::createActions()
 
 void MainWindow::connectModelActions()
 {
-    connect(reloadAllMailboxes, &QAction::triggered, imapModel(), &Imap::Mailbox::Model::reloadMailboxList);
-    connect(netOffline, &QAction::triggered,
-            qobject_cast<Imap::Mailbox::NetworkWatcher*>(m_imapAccess->networkWatcher()), &Imap::Mailbox::NetworkWatcher::setNetworkOffline);
-    connect(netExpensive, &QAction::triggered,
-            qobject_cast<Imap::Mailbox::NetworkWatcher*>(m_imapAccess->networkWatcher()), &Imap::Mailbox::NetworkWatcher::setNetworkExpensive);
-    connect(netOnline, &QAction::triggered,
-            qobject_cast<Imap::Mailbox::NetworkWatcher*>(m_imapAccess->networkWatcher()), &Imap::Mailbox::NetworkWatcher::setNetworkOnline);
-    netExpensive->setEnabled(imapAccess()->isConfigured());
-    netOnline->setEnabled(imapAccess()->isConfigured());
+    // Null receiver with no account configured; the action is disabled in that state
+    if (auto *model = imapModel())
+        connect(reloadAllMailboxes, &QAction::triggered, model, &Imap::Mailbox::Model::reloadMailboxList);
+    // Outbound only, and to every account: see D6. The reverse direction -- an
+    // account going offline because it failed -- deliberately does *not* come back
+    // here, or one bad password would silently overwrite what the user asked for.
+    connect(netOffline, &QAction::triggered, this, [this]() {
+        setDesiredNetworkPolicy(Imap::Mailbox::NETWORK_OFFLINE);
+    });
+    connect(netExpensive, &QAction::triggered, this, [this]() {
+        setDesiredNetworkPolicy(Imap::Mailbox::NETWORK_EXPENSIVE);
+    });
+    connect(netOnline, &QAction::triggered, this, [this]() {
+        setDesiredNetworkPolicy(Imap::Mailbox::NETWORK_ONLINE);
+    });
+    const bool configured = hasAccount() && imapAccess()->isConfigured();
+    netExpensive->setEnabled(configured);
+    netOnline->setEnabled(configured);
+
+    // The Model's effective-policy signals used to tick these on connect; now that
+    // they no longer do, show what the user actually asked for. The accounts have
+    // already applied it themselves in ImapAccess::doConnect().
+    //
+    // Queued on purpose: connectModelActions() runs from createActions() while the
+    // window is still being built, and these slots reach for the status bar and the
+    // tray icon. The Model signals which used to drive them were queued too, so this
+    // keeps the same timing rather than relying on construction order.
+    const auto policy = m_imapAccess ? m_imapAccess->preferredNetworkPolicy()
+                                     : Imap::Mailbox::NETWORK_ONLINE;
+    QTimer::singleShot(0, this, [this, policy]() {
+        switch (policy) {
+        case Imap::Mailbox::NETWORK_OFFLINE:
+            networkPolicyOffline();
+            break;
+        case Imap::Mailbox::NETWORK_EXPENSIVE:
+            networkPolicyExpensive();
+            break;
+        case Imap::Mailbox::NETWORK_ONLINE:
+            networkPolicyOnline();
+            break;
+        }
+    });
 }
 
 void MainWindow::createMenus()
@@ -807,10 +870,19 @@ void MainWindow::createWidgets()
     connect(m_delayedStateSaving, &QTimer::timeout, this, &MainWindow::saveSizesAndState);
 
     mboxTree = new MailBoxTreeView(nullptr, m_settings);
-    mboxTree->setDesiredExpansion(m_settings->value(Common::SettingsNames::guiExpandedMailboxes).toStringList());
+    for (const auto &accountId : m_accountsManager->accountIds()) {
+        mboxTree->setDesiredExpansion(accountId,
+                                      m_accountsManager->accountById(accountId)->settings()
+                                          ->value(Common::SettingsNames::guiExpandedMailboxes).toStringList());
+    }
     connect(mboxTree, &QWidget::customContextMenuRequested, this, &MainWindow::showContextMenuMboxTree);
-    connect(mboxTree, &MailBoxTreeView::mailboxExpansionChanged, this, [this](const QStringList &mailboxNames) {
-        m_settings->setValue(Common::SettingsNames::guiExpandedMailboxes, mailboxNames);
+    connect(mboxTree, &MailBoxTreeView::mailboxExpansionChanged, this,
+            [this](const QString &accountId, const QStringList &mailboxNames) {
+        // Straight to the owning account: two accounts have their own INBOX, so this
+        // cannot go to a single shared key
+        if (auto *account = m_accountsManager->accountById(accountId)) {
+            account->settings()->setValue(Common::SettingsNames::guiExpandedMailboxes, mailboxNames);
+        }
     });
 
     msgListWidget = new MessageListWidget(nullptr, m_favoriteTags);
@@ -886,108 +958,228 @@ void MainWindow::createWidgets()
 
 void MainWindow::setupModels()
 {
-    m_imapAccess->reloadConfiguration();
-    m_imapAccess->doConnect();
+    // Every account connects, not just the one being shown: an account the user is
+    // not currently looking at still has to receive mail, report errors and appear in
+    // the tree. connectAccountSignals() below keeps that working per account.
+    for (const auto &accountId : m_accountsManager->accountIds()) {
+        auto *account = m_accountsManager->accountById(accountId);
+        account->reloadConfiguration();
+        account->doConnect();
+    }
+
+    // Every account contributes its own PrettyMailboxModel; AccountsTreeModel roots
+    // each of them under an item named after the account.
+    m_accountsTreeModel = new Imap::Mailbox::AccountsTreeModel(this);
+    m_accountsTreeModel->setObjectName(QStringLiteral("accountsTreeModel"));
+    for (const auto &accountId : m_accountsManager->accountIds()) {
+        auto *account = m_accountsManager->accountById(accountId);
+        if (!account->mailboxModel()) {
+            // An account which failed to build a model stack at all; better left out
+            // than shown as a root which can never populate
+            continue;
+        }
+        auto *pretty = new Imap::Mailbox::PrettyMailboxModel(this, account->mailboxModel());
+        pretty->setObjectName(QStringLiteral("prettyMboxModel-%1").arg(accountId));
+        // From the setting, not from m_actionShowOnlySubscribed: setupModels() runs
+        // before createActions(), so the action does not exist yet
+        pretty->setShowOnlySubscribed(
+                    m_settings->value(Common::SettingsNames::guiMailboxListShowOnlySubscribed).toBool());
+        m_prettyMboxModels.append(pretty);
+        m_accountsTreeModel->addAccount(accountId, m_accountsManager->displayName(accountId), pretty);
+    }
+
+    // Opening a mailbox is what switches account: nobody thinks "switch to Home, then
+    // open INBOX", they just click Home's INBOX. An account's own root row stays inert
+    // and keeps its natural expand/collapse behaviour.
+    auto openMailbox = [this](const QModelIndex &index) {
+        auto *account = accountForIndex(index);
+        if (!account)
+            return; // an account root, or something with no model behind it
+        if (account != m_imapAccess)
+            setCurrentAccount(account);
+        if (auto *msgList = qobject_cast<Imap::Mailbox::MsgListModel *>(account->msgListModel()))
+            msgList->setMailbox(index);
+    };
+    connect(mboxTree, &MailBoxTreeView::clicked, this, openMailbox);
+    connect(mboxTree, &MailBoxTreeView::activated, this, openMailbox);
+    // Everything which has to keep working for accounts the user is not looking at --
+    // authentication, SSL decisions, errors, the protocol log -- is wired per account.
+    // NOTE: Model's networkPolicy* signals are deliberately *not* connected: they
+    // report what one connection is effectively doing, and an account dropping offline
+    // after a failed login would otherwise tick the Offline radio and grey out actions
+    // for every other account. See D6.
+    for (const auto &accountId : m_accountsManager->accountIds()) {
+        connectAccountSignals(m_accountsManager->accountById(accountId));
+    }
+
+    mboxTree->setModel(m_accountsTreeModel);
+
+    // ...and everything which follows the shown account is bound here, and rebound
+    // whenever that changes.
+    setCurrentAccount(m_imapAccess);
+}
+
+/** @short Rebind everything which follows the account being shown */
+void MainWindow::forgetAccount(const QString &accountId)
+{
+    auto *account = m_accountsManager->accountById(accountId);
+    if (!account)
+        return;
+
+    // Move off it first: everything setCurrentAccount() bound points at models this
+    // account owns and is about to delete
+    if (account == m_imapAccess) {
+        for (const auto &otherId : m_accountsManager->accountIds()) {
+            if (otherId == accountId)
+                continue;
+            if (auto *other = m_accountsManager->accountById(otherId)) {
+                setCurrentAccount(other);
+                break;
+            }
+        }
+    }
+    if (account == m_imapAccess) {
+        // It was the last one: the window runs with no account at all until one is added
+        setCurrentAccount(nullptr);
+    }
+
+    if (m_accountsTreeModel)
+        m_accountsTreeModel->removeAccount(accountId);
+
+    for (auto it = m_prettyMboxModels.begin(); it != m_prettyMboxModels.end(); ) {
+        if ((*it)->sourceModel() == account->mailboxModel()) {
+            delete *it;
+            it = m_prettyMboxModels.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (auto *model = qobject_cast<Imap::Mailbox::Model *>(account->imapModel()))
+        protocolLogger->unregisterAccount(model);
+
+    // Its identities go too, or the composer's From dropdown keeps offering addresses
+    // belonging to an account which no longer exists
+    if (auto *identities = m_senderIdentities.take(accountId)) {
+        m_allSenderIdentities->removeSourceModel(identities);
+        delete identities;
+    }
+}
+
+void MainWindow::setCurrentAccount(Imap::ImapAccess *account)
+{
+    auto *previous = m_imapAccess;
+    m_imapAccess = account;
+
+    if (!account) {
+        // Every account was deleted. Let go of everything which pointed into one and
+        // leave an empty window, rather than views still bound to freed models.
+        delete m_currentAccountBindings;
+        m_currentAccountBindings = nullptr;
+#ifdef TROJITA_HAVE_MSGVIEW
+        if (previous) {
+            // Only when actually leaving an account. During construction there is
+            // nothing on screen to clear, and setEmpty() emits messageChanged into
+            // slotUpdateMessageActions(), whose actions createActions() has not built
+            // yet -- setupModels() runs first.
+            m_messageWidget->messageView->setEmpty();
+        }
+#endif
+        msgListWidget->tree->setModel(nullptr);
+        allTree->setModel(nullptr);
+        taskTree->setModel(nullptr);
+        delete prettyMsgListModel;
+        prettyMsgListModel = nullptr;
+        busyParsersIndicator->setImapModel(nullptr);
+        m_settings->remove(Common::SettingsNames::guiCurrentAccount);
+        slotUpdateWindowTitle();
+        return;
+    }
+
+    m_settings->setValue(Common::SettingsNames::guiCurrentAccount, account->settings()->accountId());
+
+    auto *model = qobject_cast<Imap::Mailbox::Model *>(account->imapModel());
+    auto *realMsgListModel = qobject_cast<Imap::Mailbox::MsgListModel *>(account->msgListModel());
+    auto *realThreadingModel = qobject_cast<Imap::Mailbox::ThreadingMsgListModel *>(account->threadingMsgListModel());
+    if (!model || !realMsgListModel || !realThreadingModel)
+        return; // an account which never managed to connect
+
+    // Everything below is made with this as its context, so switching away drops the
+    // lot in one go rather than leaving the previous account driving the message list
+    delete m_currentAccountBindings;
+    m_currentAccountBindings = new QObject(this);
+    auto *ctx = m_currentAccountBindings;
+
+    // The pretty layer belongs to the shown account's threading model, so it is
+    // rebuilt rather than re-pointed; the view gets the new one before the old one dies
+    auto *previousPretty = prettyMsgListModel;
+    prettyMsgListModel = new Imap::Mailbox::PrettyMsgListModel(this);
+    prettyMsgListModel->setSourceModel(account->threadingMsgListModel());
+    prettyMsgListModel->setObjectName(QStringLiteral("prettyMsgListModel-%1").arg(account->settings()->accountId()));
 
 #ifdef TROJITA_HAVE_MSGVIEW
-    m_messageWidget->messageView->setNetworkWatcher(qobject_cast<Imap::Mailbox::NetworkWatcher*>(m_imapAccess->networkWatcher()));
+    if (previous && previous != account) {
+        // Whatever is on screen belongs to the account we are leaving. Only on a real
+        // switch: during construction there is nothing to clear, and setEmpty() emits
+        // messageChanged, whose handler touches actions createActions() has not made yet.
+        m_messageWidget->messageView->setEmpty();
+    }
+    m_messageWidget->messageView->setNetworkWatcher(
+                qobject_cast<Imap::Mailbox::NetworkWatcher *>(account->networkWatcher()));
 #endif
 
-    auto realThreadingModel = qobject_cast<Imap::Mailbox::ThreadingMsgListModel*>(m_imapAccess->threadingMsgListModel());
-    Q_ASSERT(realThreadingModel);
-    auto realMsgListModel = qobject_cast<Imap::Mailbox::MsgListModel*>(m_imapAccess->msgListModel());
-    Q_ASSERT(realMsgListModel);
+    msgListWidget->tree->setModel(prettyMsgListModel);
+    delete previousPretty;
+    connect(msgListWidget->tree->selectionModel(), &QItemSelectionModel::selectionChanged,
+            ctx, [this]() { updateMessageFlags(); });
 
-    prettyMboxModel = new Imap::Mailbox::PrettyMailboxModel(this, qobject_cast<QAbstractItemModel *>(m_imapAccess->mailboxModel()));
-    prettyMboxModel->setObjectName(QStringLiteral("prettyMboxModel"));
     connect(realThreadingModel, &Imap::Mailbox::ThreadingMsgListModel::sortingFailed,
-            msgListWidget, &MessageListWidget::slotSortingFailed);
-    prettyMsgListModel = new Imap::Mailbox::PrettyMsgListModel(this);
-    prettyMsgListModel->setSourceModel(m_imapAccess->threadingMsgListModel());
-    prettyMsgListModel->setObjectName(QStringLiteral("prettyMsgListModel"));
+            ctx, [this](){ msgListWidget->slotSortingFailed(); });
+    connect(prettyMsgListModel, &Imap::Mailbox::PrettyMsgListModel::sortingPreferenceChanged,
+            ctx, [this](int column, Qt::SortOrder order) { slotSortingConfirmed(column, order); });
 
-    connect(mboxTree, &MailBoxTreeView::clicked,
-            realMsgListModel,
-            static_cast<void (Imap::Mailbox::MsgListModel::*)(const QModelIndex &)>(&Imap::Mailbox::MsgListModel::setMailbox));
-    connect(mboxTree, &MailBoxTreeView::activated,
-            realMsgListModel,
-            static_cast<void (Imap::Mailbox::MsgListModel::*)(const QModelIndex &)>(&Imap::Mailbox::MsgListModel::setMailbox));
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::dataChanged, this, &MainWindow::updateMessageFlags);
-    connect(qobject_cast<Imap::Mailbox::MsgListModel*>(m_imapAccess->msgListModel()), &Imap::Mailbox::MsgListModel::messagesAvailable,
-            this, &MainWindow::slotScrollToUnseenMessage);
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::rowsInserted, msgListWidget, &MessageListWidget::slotAutoEnableDisableSearch);
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::rowsRemoved, msgListWidget, &MessageListWidget::slotAutoEnableDisableSearch);
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::rowsRemoved, this, &MainWindow::updateMessageFlags);
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::layoutChanged, msgListWidget, &MessageListWidget::slotAutoEnableDisableSearch);
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::layoutChanged, this, &MainWindow::updateMessageFlags);
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::modelReset, msgListWidget, &MessageListWidget::slotAutoEnableDisableSearch);
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::modelReset, this, &MainWindow::updateMessageFlags);
-    connect(realMsgListModel, &Imap::Mailbox::MsgListModel::mailboxChanged, this, &MainWindow::slotMailboxChanged);
+    auto *msgList = account->msgListModel();
+    connect(msgList, &QAbstractItemModel::dataChanged, ctx, [this]() { updateMessageFlags(); });
+    connect(realMsgListModel, &Imap::Mailbox::MsgListModel::messagesAvailable,
+            ctx, [this]() { slotScrollToUnseenMessage(); });
+    connect(msgList, &QAbstractItemModel::rowsInserted, ctx, [this]() { msgListWidget->slotAutoEnableDisableSearch(); });
+    connect(msgList, &QAbstractItemModel::rowsRemoved, ctx, [this]() { msgListWidget->slotAutoEnableDisableSearch(); });
+    connect(msgList, &QAbstractItemModel::rowsRemoved, ctx, [this]() { updateMessageFlags(); });
+    connect(msgList, &QAbstractItemModel::layoutChanged, ctx, [this]() { msgListWidget->slotAutoEnableDisableSearch(); });
+    connect(msgList, &QAbstractItemModel::layoutChanged, ctx, [this]() { updateMessageFlags(); });
+    connect(msgList, &QAbstractItemModel::modelReset, ctx, [this]() { msgListWidget->slotAutoEnableDisableSearch(); });
+    connect(msgList, &QAbstractItemModel::modelReset, ctx, [this]() { updateMessageFlags(); });
+    connect(msgList, &QAbstractItemModel::modelReset, ctx, [this]() { slotUpdateWindowTitle(); });
+    connect(realMsgListModel, &Imap::Mailbox::MsgListModel::mailboxChanged,
+            ctx, [this](const QModelIndex &mailbox) { slotMailboxChanged(mailbox); });
 
-    connect(imapModel(), &Imap::Mailbox::Model::alertReceived, this, &MainWindow::alertReceived);
-    connect(imapModel(), &Imap::Mailbox::Model::imapError, this, &MainWindow::imapError);
-    connect(imapModel(), &Imap::Mailbox::Model::networkError, this, &MainWindow::networkError);
-    connect(imapModel(), &Imap::Mailbox::Model::authRequested, this, &MainWindow::authenticationRequested, Qt::QueuedConnection);
-    connect(imapModel(), &Imap::Mailbox::Model::authAttemptFailed, this, [this]() {
-        m_ignoreStoredPassword = true;
-    });
-
-    connect(imapModel(), &Imap::Mailbox::Model::networkPolicyOffline, this, &MainWindow::networkPolicyOffline);
-    connect(imapModel(), &Imap::Mailbox::Model::networkPolicyExpensive, this, &MainWindow::networkPolicyExpensive);
-    connect(imapModel(), &Imap::Mailbox::Model::networkPolicyOnline, this, &MainWindow::networkPolicyOnline);
-    connect(imapModel(), &Imap::Mailbox::Model::connectionStateChanged, this, [this](uint, const Imap::ConnectionState state) {
-        if (state == Imap::CONN_STATE_AUTHENTICATED) {
-            m_ignoreStoredPassword = false;
-        }
-    });
-    connect(imapModel(), &Imap::Mailbox::Model::connectionStateChanged, this, &MainWindow::showConnectionStatus);
-
-    connect(imapModel(), &Imap::Mailbox::Model::mailboxDeletionFailed, this, &MainWindow::slotMailboxDeleteFailed);
-    connect(imapModel(), &Imap::Mailbox::Model::mailboxCreationFailed, this, &MainWindow::slotMailboxCreateFailed);
-    connect(imapModel(), &Imap::Mailbox::Model::mailboxSyncFailed, this, &MainWindow::slotMailboxSyncFailed);
-
-    connect(imapModel(), &Imap::Mailbox::Model::logged, protocolLogger, &ProtocolLoggerWidget::log);
-    connect(imapModel(), &Imap::Mailbox::Model::connectionStateChanged, protocolLogger, &ProtocolLoggerWidget::onConnectionClosed);
-
-    auto nw = qobject_cast<Imap::Mailbox::NetworkWatcher *>(m_imapAccess->networkWatcher());
-    Q_ASSERT(nw);
-    connect(nw, &Imap::Mailbox::NetworkWatcher::reconnectAttemptScheduled,
-            this, [this](const int timeout) {
+    if (auto *nw = qobject_cast<Imap::Mailbox::NetworkWatcher *>(account->networkWatcher())) {
+        connect(nw, &Imap::Mailbox::NetworkWatcher::reconnectAttemptScheduled, ctx, [this](const int timeout) {
             //~ singular Attempting to reconnect in %n second
             //~ plural Attempting to reconnect in %n seconds
             showStatusMessage(tr("Attempting to reconnect in %n second(s)..", nullptr, timeout/1000));
-            });
-    connect(nw, &Imap::Mailbox::NetworkWatcher::resetReconnectState, this, &MainWindow::slotResetReconnectState);
+        });
+        connect(nw, &Imap::Mailbox::NetworkWatcher::resetReconnectState, ctx, [this]() { slotResetReconnectState(); });
+    }
 
-    connect(imapModel(), &Imap::Mailbox::Model::mailboxFirstUnseenMessage, this, &MainWindow::slotScrollToUnseenMessage);
+    connect(model, &Imap::Mailbox::Model::mailboxFirstUnseenMessage, ctx, [this]() { slotScrollToUnseenMessage(); });
+    connect(model, &Imap::Mailbox::Model::capabilitiesUpdated, ctx, [this](const QStringList &caps) { slotCapabilitiesUpdated(caps); });
+    connect(model, &Imap::Mailbox::Model::messageCountPossiblyChanged, ctx, [this]() { slotUpdateWindowTitle(); });
 
-    connect(imapModel(), &Imap::Mailbox::Model::capabilitiesUpdated, this, &MainWindow::slotCapabilitiesUpdated);
+    allTree->setModel(model);
+    taskTree->setModel(model->taskModel());
+    connect(model->taskModel(), &QAbstractItemModel::layoutChanged, ctx, [this]() { taskTree->expandAll(); });
+    connect(model->taskModel(), &QAbstractItemModel::modelReset, ctx, [this]() { taskTree->expandAll(); });
+    connect(model->taskModel(), &QAbstractItemModel::rowsInserted, ctx, [this]() { taskTree->expandAll(); });
+    connect(model->taskModel(), &QAbstractItemModel::rowsRemoved, ctx, [this]() { taskTree->expandAll(); });
+    connect(model->taskModel(), &QAbstractItemModel::rowsMoved, ctx, [this]() { taskTree->expandAll(); });
 
-    connect(m_imapAccess->msgListModel(), &QAbstractItemModel::modelReset, this, &MainWindow::slotUpdateWindowTitle);
-    connect(imapModel(), &Imap::Mailbox::Model::messageCountPossiblyChanged, this, &MainWindow::slotUpdateWindowTitle);
+    busyParsersIndicator->setImapModel(model);
 
-    connect(prettyMsgListModel, &Imap::Mailbox::PrettyMsgListModel::sortingPreferenceChanged, this, &MainWindow::slotSortingConfirmed);
+    slotUpdateWindowTitle();
 
-    //Imap::Mailbox::ModelWatcher* w = new Imap::Mailbox::ModelWatcher( this );
-    //w->setModel( imapModel() );
-
-    //ModelTest* tester = new ModelTest( prettyMboxModel, this ); // when testing, test just one model at time
-
-    mboxTree->setModel(prettyMboxModel);
-    msgListWidget->tree->setModel(prettyMsgListModel);
-    connect(msgListWidget->tree->selectionModel(), &QItemSelectionModel::selectionChanged, this, &MainWindow::updateMessageFlags);
-
-    allTree->setModel(imapModel());
-    taskTree->setModel(imapModel()->taskModel());
-    connect(imapModel()->taskModel(), &QAbstractItemModel::layoutChanged, taskTree, &QTreeView::expandAll);
-    connect(imapModel()->taskModel(), &QAbstractItemModel::modelReset, taskTree, &QTreeView::expandAll);
-    connect(imapModel()->taskModel(), &QAbstractItemModel::rowsInserted, taskTree, &QTreeView::expandAll);
-    connect(imapModel()->taskModel(), &QAbstractItemModel::rowsRemoved, taskTree, &QTreeView::expandAll);
-    connect(imapModel()->taskModel(), &QAbstractItemModel::rowsMoved, taskTree, &QTreeView::expandAll);
-
-    busyParsersIndicator->setImapModel(imapModel());
-
-    auto accountIconName = m_settings->value(Common::SettingsNames::imapAccountIcon).toString();
+    auto accountIconName = accountSettings()
+            ? accountSettings()->value(Common::SettingsNames::imapAccountIcon).toString() : QString();
     if (accountIconName.isEmpty()) {
         qApp->setWindowIcon(UiUtils::loadIcon(QStringLiteral("trojita")));
     } else if (accountIconName.contains(QDir::separator())) {
@@ -1019,7 +1211,6 @@ void MainWindow::createSysTray()
     connect(m_trayIcon, &QObject::destroyed, trayIconMenu, &QObject::deleteLater);
 
     connect(m_trayIcon, &QSystemTrayIcon::activated, this, &MainWindow::slotIconActivated);
-    connect(imapModel(), &Imap::Mailbox::Model::messageCountPossiblyChanged, this, &MainWindow::handleTrayIconChange);
     m_trayIcon->setVisible(true);
     m_trayIcon->show();
 }
@@ -1042,13 +1233,58 @@ void MainWindow::slotToggleSysTray()
     }
 }
 
+int MainWindow::unreadMessageCount(Imap::ImapAccess *account, bool *anyMailboxes) const
+{
+    Q_ASSERT(account && anyMailboxes);
+    if (!account || !anyMailboxes)
+        return 0;
+    *anyMailboxes = false;
+
+    auto *mailboxes = account->mailboxModel();
+    auto *model = qobject_cast<Imap::Mailbox::Model *>(account->imapModel());
+    if (!mailboxes || !model)
+        return 0; // not connected yet
+
+    // Which mailboxes count is the account's own setting, so this is asked per account
+    const auto watchingMode = account->settings()->value(Common::SettingsNames::watchedFoldersKey).toString();
+    if (watchingMode == Common::SettingsNames::watchAll || watchingMode == Common::SettingsNames::watchSubscribed) {
+        const bool subscribedOnly = watchingMode == Common::SettingsNames::watchSubscribed;
+        *anyMailboxes = mailboxes->hasChildren();
+        return std::accumulate(UiUtils::QaimDfsIterator(mailboxes->index(0, 0), mailboxes),
+                               UiUtils::QaimDfsIterator(), 0, [subscribedOnly](const int acc, const QModelIndex &idx) {
+            if (subscribedOnly && !idx.data(Imap::Mailbox::RoleMailboxIsSubscribed).toBool())
+                return acc;
+            auto x = idx.data(Imap::Mailbox::RoleUnreadMessageCount).toInt();
+            return x > 0 ? acc + x : acc;
+        });
+    }
+
+    // just for the INBOX
+    const QModelIndex mailbox = model->index(1, 0, QModelIndex());
+    if (mailbox.isValid() && mailbox.data(Imap::Mailbox::RoleMailboxName).toString() == QLatin1String("INBOX")
+            && mailbox.data(Imap::Mailbox::RoleUnreadMessageCount).toInt() > 0) {
+        *anyMailboxes = true;
+        return mailbox.data(Imap::Mailbox::RoleUnreadMessageCount).toInt();
+    }
+    return 0;
+}
+
 void MainWindow::handleTrayIconChange()
 {
     if (!m_trayIcon)
         return;
 
-    const bool isOffline = qobject_cast<Imap::Mailbox::NetworkWatcher *>(m_imapAccess->networkWatcher())->effectiveNetworkPolicy()
-            == Imap::Mailbox::NETWORK_OFFLINE;
+    // Offline only when *every* account is: one account failing must not make the
+    // whole tray look disconnected while the others are happily syncing
+    bool isOffline = true;
+    for (const auto &accountId : m_accountsManager->accountIds()) {
+        auto *watcher = qobject_cast<Imap::Mailbox::NetworkWatcher *>(
+                    m_accountsManager->accountById(accountId)->networkWatcher());
+        if (watcher && watcher->effectiveNetworkPolicy() != Imap::Mailbox::NETWORK_OFFLINE) {
+            isOffline = false;
+            break;
+        }
+    }
     auto pixmap = qApp->windowIcon()
                 .pixmap(QSize(32, 32), isOffline ? QIcon::Disabled : QIcon::Normal);
     QString tooltip;
@@ -1059,36 +1295,18 @@ void MainWindow::handleTrayIconChange()
         tooltip = QStringLiteral("Trojitá [%1]").arg(profileName);
     }
 
+    // Summed over every account. The tray is the one place which must not follow the
+    // shown account: mail arriving in an account the user is not looking at is exactly
+    // what a notification is for.
     int unreadCount = 0;
     bool numbersValid = false;
-
-    auto watchingMode = settings()->value(Common::SettingsNames::watchedFoldersKey).toString();
-    if (watchingMode == Common::SettingsNames::watchAll || watchingMode == Common::SettingsNames::watchSubscribed) {
-        bool subscribedOnly = watchingMode == Common::SettingsNames::watchSubscribed;
-        unreadCount = std::accumulate(UiUtils::QaimDfsIterator(m_imapAccess->mailboxModel()->index(0, 0), m_imapAccess->mailboxModel()),
-                                      UiUtils::QaimDfsIterator(), 0, [subscribedOnly](const int acc, const QModelIndex &idx) {
-
-            if (subscribedOnly && !idx.data(Imap::Mailbox::RoleMailboxIsSubscribed).toBool())
-                return acc;
-
-            auto x = idx.data(Imap::Mailbox::RoleUnreadMessageCount).toInt();
-            if (x > 0) {
-                return acc + x;
-            } else {
-                return acc;
-            }
-        });
-        // only show stuff if there are some mailboxes, and if there are such messages
-        numbersValid = m_imapAccess->mailboxModel()->hasChildren() && unreadCount > 0;
-
-    } else {
-        // just for the INBOX
-        QModelIndex mailbox = imapModel()->index(1, 0, QModelIndex());
-        if (mailbox.isValid() && mailbox.data(Imap::Mailbox::RoleMailboxName).toString() == QLatin1String("INBOX")
-                && mailbox.data(Imap::Mailbox::RoleUnreadMessageCount).toInt() > 0) {
-            unreadCount = mailbox.data(Imap::Mailbox::RoleUnreadMessageCount).toInt();
+    for (const auto &accountId : m_accountsManager->accountIds()) {
+        auto *account = m_accountsManager->accountById(accountId);
+        bool anyMailboxes = false;
+        const int count = unreadMessageCount(account, &anyMailboxes);
+        unreadCount += count;
+        if (anyMailboxes && count > 0)
             numbersValid = true;
-        }
     }
 
     if (numbersValid) {
@@ -1201,6 +1419,10 @@ void MainWindow::showMainWindow()
 
 void MainWindow::msgListClicked(const QModelIndex &index)
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     Q_ASSERT(index.isValid());
 
     if (qApp->keyboardModifiers() & Qt::ShiftModifier || qApp->keyboardModifiers() & Qt::ControlModifier)
@@ -1251,7 +1473,9 @@ void MainWindow::openCompleteMessageWidget()
 
     CompleteMessageWidget *widget = new CompleteMessageWidget(0, m_settings, m_pluginManager, m_favoriteTags);
     widget->messageView->setMessage(index);
-    widget->messageView->setNetworkWatcher(qobject_cast<Imap::Mailbox::NetworkWatcher*>(m_imapAccess->networkWatcher()));
+    if (m_imapAccess)
+        if (hasAccount())
+            widget->messageView->setNetworkWatcher(qobject_cast<Imap::Mailbox::NetworkWatcher*>(m_imapAccess->networkWatcher()));
     widget->setFocusPolicy(Qt::StrongFocus);
     widget->setWindowTitle(index.data(Imap::Mailbox::RoleMessageSubject).toString());
     widget->setAttribute(Qt::WA_DeleteOnClose);
@@ -1264,7 +1488,30 @@ void MainWindow::openCompleteMessageWidget()
 void MainWindow::showContextMenuMboxTree(const QPoint &position)
 {
     QList<QAction *> actionList;
-    if (mboxTree->indexAt(position).isValid()) {
+    const QModelIndex clicked = mboxTree->indexAt(position);
+
+    if (m_accountsTreeModel && clicked.isValid()
+            && clicked.data(Imap::Mailbox::RoleIsAccountRoot).toBool()) {
+        // An account row is not a mailbox, so none of the mailbox actions apply.
+        // Reconnecting is the way back for an account which stopped trying after the
+        // server refused its password.
+        const QString accountId = m_accountsTreeModel->accountIdFor(clicked);
+        auto *account = m_accountsManager->accountById(accountId);
+        if (!account)
+            return;
+        QMenu menu(this);
+        auto *reconnect = menu.addAction(tr("Reconnect"));
+        if (account->isAuthenticationRejected()) {
+            reconnect->setText(tr("Reconnect (password was refused)"));
+        }
+        connect(reconnect, &QAction::triggered, this, [account]() { account->reconnect(); });
+        menu.addSeparator();
+        menu.addAction(m_actionShowOnlySubscribed);
+        menu.exec(mboxTree->mapToGlobal(position));
+        return;
+    }
+
+    if (clicked.isValid()) {
         actionList.append(createChildMailbox);
         actionList.append(deleteCurrentMailbox);
         actionList.append(m_actionMarkMailboxAsRead);
@@ -1272,7 +1519,7 @@ void MainWindow::showContextMenuMboxTree(const QPoint &position)
         actionList.append(reloadMboxList);
 
         actionList.append(m_actionSubscribeMailbox);
-        m_actionSubscribeMailbox->setChecked(mboxTree->indexAt(position).data(Imap::Mailbox::RoleMailboxIsSubscribed).toBool());
+        m_actionSubscribeMailbox->setChecked(clicked.data(Imap::Mailbox::RoleMailboxIsSubscribed).toBool());
     } else {
         actionList.append(createTopMailbox);
     }
@@ -1324,17 +1571,24 @@ void MainWindow::slotReloadMboxList()
         Q_ASSERT(item.isValid());
         if (item.column() != 0)
             continue;
+        auto *model = imapModelForIndex(item);
+        if (!model)
+            continue; // an account root
         Imap::Mailbox::TreeItemMailbox *mbox = dynamic_cast<Imap::Mailbox::TreeItemMailbox *>(
                 Imap::Mailbox::Model::realTreeItem(item)
                                                );
         Q_ASSERT(mbox);
-        mbox->rescanForChildMailboxes(imapModel());
+        mbox->rescanForChildMailboxes(model);
     }
 }
 
 /** @short Request a check for new messages in selected mailbox */
 void MainWindow::slotResyncMbox()
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     if (! imapModel()->isNetworkAvailable())
         return;
 
@@ -1342,7 +1596,10 @@ void MainWindow::slotResyncMbox()
         Q_ASSERT(item.isValid());
         if (item.column() != 0)
             continue;
-        imapModel()->resyncMailbox(item);
+        auto *model = imapModelForIndex(item);
+        if (!model)
+            continue; // an account root
+        model->resyncMailbox(item);
     }
 }
 
@@ -1389,6 +1646,89 @@ void MainWindow::cacheError(const QString &message)
                                      "All caching will be disabled.\n\n%1").arg(message));
 }
 
+
+void MainWindow::connectAccountSignals(Imap::ImapAccess *account)
+{
+    Q_ASSERT(account);
+    if (!account)
+        return;
+    auto *model = qobject_cast<Imap::Mailbox::Model *>(account->imapModel());
+    if (!model)
+        return; // not connected yet
+
+    const QString accountId = account->settings()->accountId();
+
+    connect(account, &Imap::ImapAccess::cacheError, this, &MainWindow::cacheError, Qt::UniqueConnection);
+    connect(account, &Imap::ImapAccess::checkSslPolicy, this, [this, account]() {
+        checkSslPolicy(account);
+    }, Qt::QueuedConnection);
+
+    connect(model, &Imap::Mailbox::Model::alertReceived, this, &MainWindow::alertReceived);
+    connect(model, &Imap::Mailbox::Model::imapError, this, &MainWindow::imapError);
+    connect(model, &Imap::Mailbox::Model::networkError, this, &MainWindow::networkError);
+    connect(model, &Imap::Mailbox::Model::authRequested, this, [this, account]() {
+        authenticationRequested(account);
+    }, Qt::QueuedConnection);
+    connect(model, &Imap::Mailbox::Model::authAttemptFailed, this, [this, accountId]() {
+        m_ignoreStoredPassword.insert(accountId);
+    });
+    connect(model, &Imap::Mailbox::Model::connectionStateChanged, this,
+            [this, accountId](uint, const Imap::ConnectionState state) {
+        if (state == Imap::CONN_STATE_AUTHENTICATED) {
+            m_ignoreStoredPassword.remove(accountId);
+        }
+    });
+    connect(model, &Imap::Mailbox::Model::connectionStateChanged, this, &MainWindow::showConnectionStatus);
+
+    // The tray counts every account, so it listens to every account
+    connect(model, &Imap::Mailbox::Model::messageCountPossiblyChanged, this, &MainWindow::handleTrayIconChange);
+
+    connect(model, &Imap::Mailbox::Model::mailboxDeletionFailed, this, &MainWindow::slotMailboxDeleteFailed);
+    connect(model, &Imap::Mailbox::Model::mailboxCreationFailed, this, &MainWindow::slotMailboxCreateFailed);
+    connect(model, &Imap::Mailbox::Model::mailboxSyncFailed, this, &MainWindow::slotMailboxSyncFailed);
+
+    // The protocol log is a global tool, never rebound: every account registers and
+    // each tab says whose connection it is. Connection ids come from the process-wide
+    // Common::ConnectionId, so they never collide.
+    protocolLogger->registerAccount(model, m_accountsManager->displayName(accountId));
+}
+
+void MainWindow::setDesiredNetworkPolicy(const Imap::Mailbox::NetworkPolicy policy)
+{
+    // Every account, not just the shown one: the switch describes the user's
+    // connectivity. Each account still keeps its own imap.startmode as the value it
+    // comes back up with, which ImapAccess persists off desiredNetworkPolicyChanged.
+    for (const auto &accountId : m_accountsManager->accountIds()) {
+        auto *account = m_accountsManager->accountById(accountId);
+        auto *watcher = qobject_cast<Imap::Mailbox::NetworkWatcher *>(account->networkWatcher());
+        if (!watcher)
+            continue; // not connected yet
+        switch (policy) {
+        case Imap::Mailbox::NETWORK_OFFLINE:
+            watcher->setNetworkOffline();
+            break;
+        case Imap::Mailbox::NETWORK_EXPENSIVE:
+            watcher->setNetworkExpensive();
+            break;
+        case Imap::Mailbox::NETWORK_ONLINE:
+            watcher->setNetworkOnline();
+            break;
+        }
+    }
+
+    switch (policy) {
+    case Imap::Mailbox::NETWORK_OFFLINE:
+        networkPolicyOffline();
+        break;
+    case Imap::Mailbox::NETWORK_EXPENSIVE:
+        networkPolicyExpensive();
+        break;
+    case Imap::Mailbox::NETWORK_ONLINE:
+        networkPolicyOnline();
+        break;
+    }
+}
+
 void MainWindow::networkPolicyOffline()
 {
     netExpensive->setChecked(false);
@@ -1428,7 +1768,7 @@ void MainWindow::slotResetReconnectState()
 
 void MainWindow::slotShowSettings()
 {
-    SettingsDialog *dialog = new SettingsDialog(this, m_senderIdentities, m_favoriteTags, m_settings);
+    SettingsDialog *dialog = new SettingsDialog(this, m_favoriteTags, m_settings);
     if (dialog->exec() == QDialog::Accepted) {
         // FIXME: wipe cache in case we're moving between servers
         nukeModels();
@@ -1438,7 +1778,9 @@ void MainWindow::slotShowSettings()
         removeSysTray();
         slotToggleSysTray();
     }
-    QString method = m_settings->value(Common::SettingsNames::imapMethodKey).toString();
+    if (!accountSettings())
+        return;
+    QString method = accountSettings()->value(Common::SettingsNames::imapMethodKey).toString();
     if (method != Common::SettingsNames::methodTCP && method != Common::SettingsNames::methodSSL &&
             method != Common::SettingsNames::methodProcess ) {
         Gui::Util::messageBoxCritical(this, tr("No Configuration"),
@@ -1447,27 +1789,27 @@ void MainWindow::slotShowSettings()
     applySizesAndState();
 }
 
-void MainWindow::authenticationRequested()
+void MainWindow::authenticationRequested(Imap::ImapAccess *account)
 {
+    Q_ASSERT(account);
+    if (!account)
+        return;
     Plugins::PasswordPlugin *password = pluginManager()->password();
     if (password) {
-        // FIXME: use another account-id at some point in future
-        //        Currently the accountName will be empty unless Trojita has been
-        //        called with a profile, and then the profile will be used as the
-        //        accountName.
-        QString accountName = m_imapAccess->accountName();
-        if (accountName.isEmpty())
-            accountName = QStringLiteral("account-0");
-        Plugins::PasswordJob *job = password->requestPassword(accountName, QStringLiteral("imap"));
+        // The normalised id, which is what the password store has been keyed by all
+        // along (see ImapAccess's constructor)
+        Plugins::PasswordJob *job = password->requestPassword(account->settings()->accountId(),
+                                                              QStringLiteral("imap"));
         if (job) {
-            connect(job, &Plugins::PasswordJob::passwordAvailable, this, [this](const QString &password) {
-                authenticationContinue(password);
+            connect(job, &Plugins::PasswordJob::passwordAvailable, this, [this, account](const QString &password) {
+                authenticationContinue(account, password);
             });
-            connect(job, &Plugins::PasswordJob::error, this, [this](const Plugins::PasswordJob::Error error, const QString &message) {
+            connect(job, &Plugins::PasswordJob::error, this, [this, account](const Plugins::PasswordJob::Error error, const QString &message) {
                 if (error == Plugins::PasswordJob::Error::NoSuchPassword) {
-                    authenticationContinue(QString());
+                    authenticationContinue(account, QString());
                 } else {
-                    authenticationContinue(QString(), tr("Failed to retrieve password from the store: %1").arg(message));
+                    authenticationContinue(account, QString(),
+                                           tr("Failed to retrieve password from the store: %1").arg(message));
                 }
             });
             job->setAutoDelete(true);
@@ -1476,34 +1818,53 @@ void MainWindow::authenticationRequested()
         }
     }
 
-    authenticationContinue(QString());
+    authenticationContinue(account, QString());
 
 }
 
-void MainWindow::authenticationContinue(const QString &password, const QString &errorMessage)
+void MainWindow::authenticationContinue(Imap::ImapAccess *account, const QString &password, const QString &errorMessage)
 {
-    const QString &user = m_settings->value(Common::SettingsNames::imapUserKey).toString();
+    Q_ASSERT(account);
+    if (!account)
+        return;
+    auto *model = qobject_cast<Imap::Mailbox::Model *>(account->imapModel());
+    if (!model)
+        return;
+
+    const QString accountId = account->settings()->accountId();
+    const QString user = account->settings()->value(Common::SettingsNames::imapUserKey).toString();
+    const QString host = account->settings()->value(Common::SettingsNames::imapHostKey).toString();
     QString pass = password;
-    if (m_ignoreStoredPassword || pass.isEmpty()) {
-        auto dialog = PasswordDialog::getPassword(this, tr("Authentication Required"),
+    if (m_ignoreStoredPassword.contains(accountId) || pass.isEmpty()) {
+        // Say which account is asking: with several configured, "provide the IMAP
+        // password" on its own is a question the user cannot answer.
+        const QString title = m_accountsManager->accountCount() > 1
+                ? tr("Authentication Required: %1").arg(m_accountsManager->displayName(accountId))
+                : tr("Authentication Required");
+        auto dialog = PasswordDialog::getPassword(this, title,
                                                   tr("<p>Please provide IMAP password for user <b>%1</b> on <b>%2</b>:</p>").arg(
-                                                      user.toHtmlEscaped(),
-                                                      m_settings->value(Common::SettingsNames::imapHostKey).toString().toHtmlEscaped()
-                                                      ),
+                                                      user.toHtmlEscaped(), host.toHtmlEscaped()),
                                                   errorMessage + (errorMessage.isEmpty() ? QString() : QStringLiteral("\n\n"))
-                                                  + imapModel()->imapAuthError());
-        connect(dialog, &PasswordDialog::gotPassword, imapModel(), &Imap::Mailbox::Model::setImapPassword);
-        connect(dialog, &PasswordDialog::rejected, imapModel(), &Imap::Mailbox::Model::unsetImapPassword);
+                                                  + model->imapAuthError());
+        connect(dialog, &PasswordDialog::gotPassword, model, &Imap::Mailbox::Model::setImapPassword);
+        connect(dialog, &PasswordDialog::rejected, model, &Imap::Mailbox::Model::unsetImapPassword);
     } else {
-        imapModel()->setImapPassword(pass);
+        model->setImapPassword(pass);
     }
 }
 
-void MainWindow::checkSslPolicy()
+void MainWindow::checkSslPolicy(Imap::ImapAccess *account)
 {
-    m_imapAccess->setSslPolicy(QMessageBox(static_cast<QMessageBox::Icon>(m_imapAccess->sslInfoIcon()),
-                                           m_imapAccess->sslInfoTitle(), m_imapAccess->sslInfoMessage(),
-                                           QMessageBox::Yes | QMessageBox::No, this).exec() == QMessageBox::Yes);
+    Q_ASSERT(account);
+    if (!account)
+        return;
+    QString title = account->sslInfoTitle();
+    if (m_accountsManager->accountCount() > 1) {
+        title = tr("%1: %2").arg(m_accountsManager->displayName(account->settings()->accountId()), title);
+    }
+    account->setSslPolicy(QMessageBox(static_cast<QMessageBox::Icon>(account->sslInfoIcon()),
+                                      title, account->sslInfoMessage(),
+                                      QMessageBox::Yes | QMessageBox::No, this).exec() == QMessageBox::Yes);
 }
 
 void MainWindow::nukeModels()
@@ -1511,14 +1872,20 @@ void MainWindow::nukeModels()
 #ifdef TROJITA_HAVE_MSGVIEW
     m_messageWidget->messageView->setEmpty();
 #endif
+    // Drop the current-account connections first: they refer to models which are
+    // about to be deleted
+    delete m_currentAccountBindings;
+    m_currentAccountBindings = nullptr;
     mboxTree->setModel(nullptr);
+    delete m_accountsTreeModel;
+    m_accountsTreeModel = nullptr;
     msgListWidget->tree->setModel(nullptr);
     allTree->setModel(nullptr);
     taskTree->setModel(nullptr);
     delete prettyMsgListModel;
     prettyMsgListModel = nullptr;
-    delete prettyMboxModel;
-    prettyMboxModel = nullptr;
+    qDeleteAll(m_prettyMboxModels);
+    m_prettyMboxModels.clear();
 }
 
 void MainWindow::recoverDrafts()
@@ -1559,6 +1926,10 @@ QModelIndexList MainWindow::translatedSelection() const
 
 void MainWindow::handleMarkAsRead(bool value)
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
 #ifdef TROJITA_HAVE_MSGVIEW
     const QModelIndexList translatedIndexes = translatedSelection();
     if (translatedIndexes.isEmpty()) {
@@ -1610,6 +1981,10 @@ void MainWindow::slotPreviousUnread()
 
 void MainWindow::handleTag(const bool checked, const int index)
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     const QModelIndexList &translatedIndexes = translatedSelection();
     if (translatedIndexes.isEmpty()) {
         qDebug() << "Model::handleTag: no valid messages";
@@ -1622,6 +1997,10 @@ void MainWindow::handleTag(const bool checked, const int index)
 
 void MainWindow::handleMarkAsDeleted(bool value)
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     const QModelIndexList translatedIndexes = translatedSelection();
     if (translatedIndexes.isEmpty()) {
         qDebug() << "Model::handleMarkAsDeleted: no valid messages";
@@ -1632,6 +2011,10 @@ void MainWindow::handleMarkAsDeleted(bool value)
 
 void MainWindow::handleMarkAsFlagged(const bool value)
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     const QModelIndexList translatedIndexes = translatedSelection();
     if (translatedIndexes.isEmpty()) {
         qDebug() << "Model::handleMarkAsFlagged: no valid messages";
@@ -1642,6 +2025,10 @@ void MainWindow::handleMarkAsFlagged(const bool value)
 
 void MainWindow::handleMarkAsJunk(const bool value)
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     const QModelIndexList translatedIndexes = translatedSelection();
     if (translatedIndexes.isEmpty()) {
         qDebug() << "Model::handleMarkAsJunk: no valid messages";
@@ -1655,6 +2042,10 @@ void MainWindow::handleMarkAsJunk(const bool value)
 
 void MainWindow::handleMarkAsNotJunk(const bool value)
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     const QModelIndexList translatedIndexes = translatedSelection();
     if (translatedIndexes.isEmpty()) {
         qDebug() << "Model::handleMarkAsNotJunk: no valid messages";
@@ -1674,11 +2065,16 @@ void MainWindow::slotMoveToArchiveFailed(const QString &error)
 
 void MainWindow::handleMoveToArchive()
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     const QModelIndexList translatedIndexes = translatedSelection();
     if (translatedIndexes.isEmpty()) {
         qDebug() << "Model::handleMoveToArchive: no valid messages";
     } else {
-        auto archiveFolderName = m_settings->value(Common::SettingsNames::imapArchiveFolderName).toString();
+        auto archiveFolderName = accountSettings()
+                ? accountSettings()->value(Common::SettingsNames::imapArchiveFolderName).toString() : QString();
         auto copyMoveMessagesTask = imapModel()->copyMoveMessages(
             archiveFolderName.isEmpty() ? Common::SettingsNames::imapDefaultArchiveFolderName : archiveFolderName,
             translatedIndexes, Imap::Mailbox::CopyMoveOperation::MOVE);
@@ -1689,12 +2085,18 @@ void MainWindow::handleMoveToArchive()
 
 void MainWindow::slotExpunge()
 {
+    if (!m_imapAccess || !imapModel())
+        return;
+    if (!hasAccount() || !imapModel())
+        return;
     imapModel()->expungeMailbox(qobject_cast<Imap::Mailbox::MsgListModel *>(m_imapAccess->msgListModel())->currentMailbox());
 }
 
 void MainWindow::slotMarkCurrentMailboxRead()
 {
-    imapModel()->markMailboxAsRead(mboxTree->currentIndex());
+    const QModelIndex index = mboxTree->currentIndex();
+    if (auto *model = imapModelForIndex(index))
+        model->markMailboxAsRead(index);
 }
 
 void MainWindow::slotCreateMailboxBelowCurrent()
@@ -1730,7 +2132,12 @@ void MainWindow::createMailboxBelow(const QModelIndex &index)
         if (ui.otherMailboxes->isChecked())
             parts << QString();
         QString targetName = parts.join(mboxPtr ? mboxPtr->separator() : QString());   // FIXME: top-level separator
-        imapModel()->createMailbox(targetName,
+        // Below the selected mailbox means in *its* account, which need not be the
+        // one currently shown
+        auto *model = index.isValid() ? imapModelForIndex(index) : imapModel();
+        if (!model)
+            return;
+        model->createMailbox(targetName,
                                    ui.subscribe->isChecked() ?
                                        Imap::Mailbox::AutoSubscription::SUBSCRIBE :
                                        Imap::Mailbox::AutoSubscription::NO_EXPLICIT_SUBSCRIPTION
@@ -1744,13 +2151,18 @@ void MainWindow::slotDeleteCurrentMailbox()
         return;
 
     QModelIndex mailbox = Imap::deproxifiedIndex(mboxTree->currentIndex());
-    Q_ASSERT(mailbox.isValid());
+    if (!mailbox.isValid())
+        return; // an account root, which is not a mailbox and cannot be deleted
     QString name = mailbox.data(Imap::Mailbox::RoleMailboxName).toString();
+    auto *model = imapModelForIndex(mboxTree->currentIndex());
+    if (!model)
+        return;
 
     if (QMessageBox::question(this, tr("Delete Mailbox"),
                               tr("Are you sure to delete mailbox %1?").arg(name),
                               QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
-        imapModel()->deleteMailbox(name);
+        // By name, so it has to go to the account which actually owns that name
+        model->deleteMailbox(name);
     }
 }
 
@@ -1761,6 +2173,10 @@ void MainWindow::updateMessageFlags()
 
 void MainWindow::updateMessageFlagsOf(const QModelIndex &index)
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     QModelIndexList indexes = index.isValid() ? QModelIndexList() << index : translatedSelection();
     const bool isValid = !indexes.isEmpty() &&
                          // either we operate on the -already valided- selection or the index must be valid
@@ -1774,7 +2190,8 @@ void MainWindow::updateMessageFlagsOf(const QModelIndex &index)
     markAsNotJunk->setEnabled(okToModify);
 
     // There's no point in moving from Archive to, well, Archive
-    auto archiveFolderName = m_settings->value(Common::SettingsNames::imapArchiveFolderName).toString();
+    auto archiveFolderName = accountSettings()
+            ? accountSettings()->value(Common::SettingsNames::imapArchiveFolderName).toString() : QString();
     if (archiveFolderName.isEmpty()) {
         archiveFolderName = Common::SettingsNames::imapDefaultArchiveFolderName;
     }
@@ -1854,6 +2271,9 @@ void MainWindow::updateMessageFlagsOf(const QModelIndex &index)
 
 void MainWindow::updateActionsOnlineOffline(bool online)
 {
+    // With no account at all, nothing here has anything to act on. Folding it in here
+    // keeps one place deciding what is usable rather than a null check per slot.
+    online = online && hasAccount();
     reloadMboxList->setEnabled(online);
     resyncMbox->setEnabled(online);
     expunge->setEnabled(online);
@@ -1877,6 +2297,15 @@ void MainWindow::updateActionsOnlineOffline(bool online)
 void MainWindow::slotUpdateMessageActions()
 {
 #ifdef TROJITA_HAVE_MSGVIEW
+    if (!senderIdentitiesModel()) {
+        // No account configured, so there is nothing to reply from. The actions may not
+        // exist yet either: setupModels() runs before createActions().
+        for (auto *action : {m_replyPrivate, m_replyAllButMe, m_replyAll, m_replyList, m_replyGuess}) {
+            if (action)
+                action->setEnabled(false);
+        }
+        return;
+    }
     Composer::RecipientList dummy;
     m_replyPrivate->setEnabled(Composer::Util::replyRecipientList(Composer::REPLY_PRIVATE, senderIdentitiesModel(),
                                                                   m_messageWidget->messageView->currentMessage(), dummy));
@@ -2019,33 +2448,37 @@ void MainWindow::invokeContactEditor()
 }
 
 /** @short Create an MSAFactory as per the settings */
-MSA::MSAFactory *MainWindow::msaFactory()
+MSA::MSAFactory *MainWindow::msaFactory(Imap::ImapAccess *account)
 {
     using namespace Common;
-    QString method = m_settings->value(SettingsNames::msaMethodKey).toString();
+    Q_ASSERT(account);
+    if (!account)
+        return nullptr;
+    auto *settings = account->settings();
+    QString method = settings->value(SettingsNames::msaMethodKey).toString();
     MSA::MSAFactory *msaFactory = nullptr;
     if (method == SettingsNames::methodSMTP || method == SettingsNames::methodSSMTP) {
-        msaFactory = new MSA::SMTPFactory(m_settings->value(SettingsNames::smtpHostKey).toString(),
-                                          m_settings->value(SettingsNames::smtpPortKey).toInt(),
+        msaFactory = new MSA::SMTPFactory(settings->value(SettingsNames::smtpHostKey).toString(),
+                                          settings->value(SettingsNames::smtpPortKey).toInt(),
                                           (method == SettingsNames::methodSSMTP),
                                           (method == SettingsNames::methodSMTP)
-                                          && m_settings->value(SettingsNames::smtpStartTlsKey).toBool(),
-                                          m_settings->value(SettingsNames::smtpAuthKey).toBool(),
-                                          m_settings->value(SettingsNames::smtpAuthReuseImapCredsKey, false).toBool() ?
-                                              m_settings->value(SettingsNames::imapUserKey).toString() :
-                                              m_settings->value(SettingsNames::smtpUserKey).toString());
+                                          && settings->value(SettingsNames::smtpStartTlsKey).toBool(),
+                                          settings->value(SettingsNames::smtpAuthKey).toBool(),
+                                          settings->value(SettingsNames::smtpAuthReuseImapCredsKey, false).toBool() ?
+                                              settings->value(SettingsNames::imapUserKey).toString() :
+                                              settings->value(SettingsNames::smtpUserKey).toString());
     } else if (method == SettingsNames::methodSENDMAIL) {
-        QStringList args = m_settings->value(SettingsNames::sendmailKey, SettingsNames::sendmailDefaultCmd).toString().split(QLatin1Char(' '));
+        QStringList args = settings->value(SettingsNames::sendmailKey, SettingsNames::sendmailDefaultCmd).toString().split(QLatin1Char(' '));
         if (args.isEmpty()) {
             return nullptr;
         }
         QString appName = args.takeFirst();
         msaFactory = new MSA::SendmailFactory(appName, args);
     } else if (method == SettingsNames::methodImapSendmail) {
-        if (!imapModel()->capabilities().contains(QStringLiteral("X-DRAFT-I01-SENDMAIL"))) {
+        if (!qobject_cast<Imap::Mailbox::Model *>(account->imapModel())->capabilities().contains(QStringLiteral("X-DRAFT-I01-SENDMAIL"))) {
             return nullptr;
         }
-        msaFactory = new MSA::ImapSubmitFactory(qobject_cast<Imap::Mailbox::Model*>(imapAccess()->imapModel()));
+        msaFactory = new MSA::ImapSubmitFactory(qobject_cast<Imap::Mailbox::Model*>(account->imapModel()));
     } else {
         return nullptr;
     }
@@ -2075,8 +2508,8 @@ void MainWindow::slotMailboxChanged(const QModelIndex &mailbox)
     using namespace Imap::Mailbox;
     QString mailboxName = mailbox.data(RoleMailboxName).toString();
     bool isSentMailbox = mailbox.isValid() && !mailboxName.isEmpty() &&
-            m_settings->value(Common::SettingsNames::composerSaveToImapKey).toBool() &&
-            mailboxName == m_settings->value(Common::SettingsNames::composerImapSentKey).toString();
+            accountSettings() && accountSettings()->value(Common::SettingsNames::composerSaveToImapKey).toBool() &&
+            mailboxName == accountSettings()->value(Common::SettingsNames::composerImapSentKey).toString();
     QTreeView *tree = msgListWidget->tree;
 
     // Automatically trigger visibility of the TO and FROM columns
@@ -2285,10 +2718,14 @@ void MainWindow::slotSubscribeCurrentMailbox()
         return;
 
     QString mailbox = index.data(Imap::Mailbox::RoleMailboxName).toString();
+    auto *model = imapModelForIndex(index);
+    if (!model)
+        return; // an account root has no mailbox name to subscribe to
+    // Again by name: two accounts can each have a mailbox called this
     if (m_actionSubscribeMailbox->isChecked()) {
-        imapModel()->subscribeMailbox(mailbox);
+        model->subscribeMailbox(mailbox);
     } else {
-        imapModel()->unsubscribeMailbox(mailbox);
+        model->unsubscribeMailbox(mailbox);
     }
 }
 
@@ -2296,7 +2733,13 @@ void MainWindow::slotShowOnlySubscribed()
 {
     if (m_actionShowOnlySubscribed->isEnabled()) {
         m_settings->setValue(Common::SettingsNames::guiMailboxListShowOnlySubscribed, m_actionShowOnlySubscribed->isChecked());
-        prettyMboxModel->setShowOnlySubscribed(m_actionShowOnlySubscribed->isChecked());
+        // A global preference, so it applies to every account's branch of the tree
+        for (auto *pretty : m_prettyMboxModels) {
+            // From the setting, not from m_actionShowOnlySubscribed: setupModels() runs
+        // before createActions(), so the action does not exist yet
+        pretty->setShowOnlySubscribed(
+                    m_settings->value(Common::SettingsNames::guiMailboxListShowOnlySubscribed).toBool());
+        }
     }
 }
 
@@ -2345,10 +2788,14 @@ void MainWindow::slotThreadMsgList()
 
     if (useThreading && actionThreadMsgList->isEnabled()) {
         msgListWidget->tree->setRootIsDecorated(true);
-        qobject_cast<Imap::Mailbox::ThreadingMsgListModel *>(m_imapAccess->threadingMsgListModel())->setUserWantsThreading(true);
+        if (m_imapAccess)
+            if (hasAccount())
+                qobject_cast<Imap::Mailbox::ThreadingMsgListModel *>(m_imapAccess->threadingMsgListModel())->setUserWantsThreading(true);
     } else {
         msgListWidget->tree->setRootIsDecorated(false);
-        qobject_cast<Imap::Mailbox::ThreadingMsgListModel *>(m_imapAccess->threadingMsgListModel())->setUserWantsThreading(false);
+        if (m_imapAccess)
+            if (hasAccount())
+                qobject_cast<Imap::Mailbox::ThreadingMsgListModel *>(m_imapAccess->threadingMsgListModel())->setUserWantsThreading(false);
     }
     m_settings->setValue(Common::SettingsNames::guiMsgListShowThreading, QVariant(useThreading));
 
@@ -2446,7 +2893,9 @@ void MainWindow::slotSortingConfirmed(int column, Qt::SortOrder order)
 void MainWindow::slotSearchRequested(const QStringList &searchConditions)
 {
     Imap::Mailbox::ThreadingMsgListModel * threadingMsgListModel =
-            qobject_cast<Imap::Mailbox::ThreadingMsgListModel *>(m_imapAccess->threadingMsgListModel());
+            m_imapAccess ? qobject_cast<Imap::Mailbox::ThreadingMsgListModel *>(m_imapAccess->threadingMsgListModel()) : nullptr;
+    if (!threadingMsgListModel)
+        return; // nothing to search in
     threadingMsgListModel->setUserSearchingSortingPreference(searchConditions, threadingMsgListModel->currentSortCriterium(),
                                                              threadingMsgListModel->currentSortOrder());
 }
@@ -2490,6 +2939,10 @@ void MainWindow::slotCapabilitiesUpdated(const QStringList &capabilities)
 
 void MainWindow::slotShowImapInfo()
 {
+    // imapModel() is null when no account is configured; the actions which reach here
+    // are disabled in that state, but a stray signal must not walk into it either.
+    if (!imapModel())
+        return;
     QString caps;
     Q_FOREACH(const QString &cap, imapModel()->capabilities()) {
         caps += tr("<li>%1</li>\n").arg(cap);
@@ -2560,10 +3013,21 @@ QSize MainWindow::sizeHint() const
 
 void MainWindow::slotUpdateWindowTitle()
 {
-    QModelIndex mailbox = qobject_cast<Imap::Mailbox::MsgListModel *>(m_imapAccess->msgListModel())->currentMailbox();
+    auto *msgList = m_imapAccess
+            ? qobject_cast<Imap::Mailbox::MsgListModel *>(m_imapAccess->msgListModel()) : nullptr;
+    QModelIndex mailbox = msgList ? msgList->currentMailbox() : QModelIndex();
+
+    // The title says which mailbox is open, so with more than one account it has to
+    // say whose. Unlike the tray it does *not* aggregate: it describes what is on
+    // screen, and only one mailbox is.
     QString profileName = QString::fromUtf8(qgetenv("TROJITA_PROFILE"));
-    if (!profileName.isEmpty())
+    if (m_imapAccess && m_accountsManager->accountCount() > 1) {
+        profileName = QLatin1String(" [")
+                + m_accountsManager->displayName(m_imapAccess->settings()->accountId())
+                + QLatin1Char(']');
+    } else if (!profileName.isEmpty()) {
         profileName = QLatin1String(" [") + profileName + QLatin1Char(']');
+    }
     if (mailbox.isValid()) {
         if (mailbox.data(Imap::Mailbox::RoleUnreadMessageCount).toInt()) {
             //~ singular %1 - %n unread - Trojitá
@@ -2674,7 +3138,9 @@ void MainWindow::slotLayoutOneAtTime()
 
 Imap::Mailbox::Model *MainWindow::imapModel() const
 {
-    return qobject_cast<Imap::Mailbox::Model *>(m_imapAccess->imapModel());
+    // Null when no account is configured at all; callers reached from user actions on
+    // an empty window have to cope, which is why the actions are disabled there.
+    return m_imapAccess ? qobject_cast<Imap::Mailbox::Model *>(m_imapAccess->imapModel()) : nullptr;
 }
 
 void MainWindow::desktopGeometryChanged()
@@ -2953,6 +3419,65 @@ void MainWindow::possiblyLoadMessageOnSplittersChanged()
 Imap::ImapAccess *MainWindow::imapAccess() const
 {
     return m_imapAccess;
+}
+
+Composer::SenderIdentitiesModel *MainWindow::senderIdentitiesModel(const QString &accountId)
+{
+    return m_senderIdentities.value(accountId);
+}
+
+void MainWindow::adoptIdentitiesOf(const QString &accountId)
+{
+    if (m_senderIdentities.contains(accountId))
+        return;
+    auto *identities = new Composer::SenderIdentitiesModel(this);
+    identities->loadFromSettings(*m_settings,
+                                 Common::AccountSettings::groupFor(accountId) + QLatin1Char('/'));
+    m_senderIdentities.insert(accountId, identities);
+    m_allSenderIdentities->addSourceModel(identities);
+}
+
+void MainWindow::reloadIdentitiesFromSettings()
+{
+    // Each account's identities come back from its own group. Used when the settings
+    // dialogue is cancelled: identities are edited on the live models, so discarding
+    // the dialogue has to put every account's back, not just the shown one's.
+    for (auto it = m_senderIdentities.constBegin(); it != m_senderIdentities.constEnd(); ++it) {
+        it.value()->loadFromSettings(*m_settings,
+                                     Common::AccountSettings::groupFor(it.key()) + QLatin1Char('/'));
+    }
+}
+
+Composer::SenderIdentitiesModel *MainWindow::senderIdentitiesModel()
+{
+    // Null with no account configured; callers must cope, as the actions are disabled
+    return m_imapAccess ? m_senderIdentities.value(m_imapAccess->settings()->accountId()) : nullptr;
+}
+
+Imap::ImapAccess *MainWindow::accountForIdentity(const QModelIndex &index) const
+{
+    // Which of the concatenated models the row came from is which account owns it
+    const QModelIndex source = m_allSenderIdentities->mapToSource(index);
+    for (auto it = m_senderIdentities.constBegin(); it != m_senderIdentities.constEnd(); ++it) {
+        if (it.value() == source.model())
+            return m_accountsManager->accountById(it.key());
+    }
+    return nullptr;
+}
+
+Imap::ImapAccess *MainWindow::accountForIndex(const QModelIndex &index) const
+{
+    auto *model = imapModelForIndex(index);
+    // Every model an ImapAccess builds is parented to it (see ImapAccess::doConnect).
+    // QObject:: is required because QAbstractItemModel::parent(const QModelIndex &)
+    // hides the QObject one.
+    return model ? qobject_cast<Imap::ImapAccess *>(model->QObject::parent()) : nullptr;
+}
+
+Imap::Mailbox::Model *MainWindow::imapModelForIndex(const QModelIndex &index) const
+{
+    const QModelIndex resolved = Imap::deproxifiedIndex(index);
+    return qobject_cast<Imap::Mailbox::Model *>(const_cast<QAbstractItemModel *>(resolved.model()));
 }
 
 void MainWindow::enableLoggingToDisk()

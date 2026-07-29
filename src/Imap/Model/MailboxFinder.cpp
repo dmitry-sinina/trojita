@@ -47,6 +47,13 @@ MailboxFinder::MailboxFinder(QObject *parent, QAbstractItemModel *model)
     connect(m_model, &QAbstractItemModel::rowsInserted, this, &MailboxFinder::checkArrivals);
 }
 
+void MailboxFinder::setSearchRoot(const QModelIndex &root)
+{
+    Q_ASSERT(!root.isValid() || root.model() == m_model);
+    m_searchRoot = root;
+    EMIT_LATER_NOARG(this, checkArrivals);
+}
+
 void MailboxFinder::addMailbox(const QString &mailbox)
 {
     m_pending.insert(mailbox);
@@ -56,7 +63,11 @@ void MailboxFinder::addMailbox(const QString &mailbox)
 void MailboxFinder::checkArrivals()
 {
     Q_FOREACH(const QString &mailbox, m_pending) {
-        QModelIndex root;
+        if (m_searchRoot.isValid() && !m_searchRoot.model()) {
+            // The account this finder belongs to went away
+            continue;
+        }
+        QModelIndex root = m_searchRoot;
         bool cont = false;
 
         // Simply use the MVC API to find an interesting object

@@ -49,19 +49,39 @@
 namespace Imap {
 
 ImapAccess::ImapAccess(QObject *parent, QSettings *settings, Plugins::PluginManager *pluginManager, const QString &accountName) :
-    QObject(parent), m_settings(settings), m_imapModel(nullptr), m_mailboxModel(nullptr), m_mailboxSubtreeModel(nullptr), m_msgListModel(nullptr),
+    QObject(parent), m_imapModel(nullptr), m_mailboxModel(nullptr), m_mailboxSubtreeModel(nullptr), m_msgListModel(nullptr),
     m_threadingMsgListModel(nullptr), m_visibleTasksModel(nullptr), m_oneMessageModel(nullptr), m_netWatcher(nullptr), m_msgQNAM(nullptr),
     m_pluginManager(pluginManager), m_passwordWatcher(nullptr), m_port(0),
     m_connectionMethod(Common::ConnectionMethod::Invalid),
     m_sslInfoIcon(UiUtils::Formatting::IconType::NoIcon),
     m_accountName(accountName)
 {
-    Imap::migrateSettings(m_settings);
+    // An empty account name means "the one account this profile has always had".
+    // It is what UiUtils::PasswordWatcher has always turned into "account-0", and the
+    // settings migration targets that same id, so all three agree.
+    const QString settingsAccountId = accountName.isEmpty()
+            ? Common::SettingsNames::firstAccountId : accountName;
+
+    // The cache is keyed by the same normalised id as the settings group and the
+    // keychain entry. It used to be the raw account name, which is empty for the
+    // default profile and so put the cache straight into the cache root, mixed in
+    // with the connection log and the autosaved drafts.
+    const QString cacheRoot = Common::writablePath(Common::LOCATION_CACHE);
+    m_cacheDir = cacheRoot + settingsAccountId + QLatin1Char('/');
+    const QString legacyCacheDir = cacheRoot + m_accountName
+            + (m_accountName.isEmpty() ? QString() : QStringLiteral("/"));
+
+    // Ordering matters twice over: the obsolete-key conversions speak the flat
+    // layout so they must run before anything is moved out of it, and both have to
+    // finish before this account's scoped view reads a thing.
+    Imap::migrateSettings(settings);
+    Imap::migrateAccountLayout(settings, settingsAccountId, legacyCacheDir, m_cacheDir);
+    m_settings = std::make_unique<Common::AccountSettings>(settings, settingsAccountId);
+
     reloadConfiguration();
-    m_cacheDir = Common::writablePath(Common::LOCATION_CACHE) + m_accountName + QLatin1Char('/');;
+
     m_passwordWatcher = new UiUtils::PasswordWatcher(this, m_pluginManager,
-                                                     // FIXME: this can be removed when support for multiple accounts is implemented
-                                                     accountName.isEmpty() ? QStringLiteral("account-0") : accountName,
+                                                     settingsAccountId,
                                                      QStringLiteral("imap"));
 }
 
@@ -335,7 +355,14 @@ void ImapAccess::doConnect()
     if (!shouldUsePersistentCache) {
         cache.reset(new Imap::Mailbox::MemoryCache());
     } else {
-        cache.reset(new Imap::Mailbox::CombinedCache(QStringLiteral("trojita-imap-cache"), m_cacheDir));
+        // The name is the QSqlDatabase *connection* name (SQLCache::open calls
+        // QSqlDatabase::addDatabase with it), so it has to differ per account. Sharing
+        // one made the second account's addDatabase() replace the first account's
+        // connection, leaving its prepared queries bound to a dead handle -- which
+        // surfaced as "Parameter count mismatch" and the cache being disabled.
+        cache.reset(new Imap::Mailbox::CombinedCache(
+                        QStringLiteral("trojita-imap-cache-%1").arg(m_settings->accountId()),
+                        m_cacheDir));
         cache->setErrorHandler([this](const QString &e) { this->onCacheError(e); });
         if (! static_cast<Imap::Mailbox::CombinedCache *>(cache.get())->open()) {
             // Error message was already shown by the cacheError() slot
@@ -356,6 +383,7 @@ void ImapAccess::doConnect()
 
     m_imapModel = new Imap::Mailbox::Model(this, cache, std::move(factory), std::move(taskFactory));
     m_imapModel->setObjectName(QStringLiteral("imapModel-%1").arg(m_accountName));
+    m_imapModel->setAccountId(m_accountName);
     m_imapModel->setCapabilitiesBlacklist(m_settings->value(Common::SettingsNames::imapBlacklistedCapabilities).toStringList());
     m_imapModel->setProperty("trojita-imap-id-no-versions", !m_settings->value(Common::SettingsNames::interopRevealVersions, true).toBool());
     m_imapModel->setProperty("trojita-imap-idle-renewal", m_settings->value(Common::SettingsNames::imapIdleRenewal).toUInt() * 60 * 1000);
@@ -595,6 +623,34 @@ void ImapAccess::setNumberRefreshInterval(const int interval)
 QString ImapAccess::accountName() const
 {
     return m_accountName;
+}
+
+Common::AccountSettings *ImapAccess::settings() const
+{
+    return m_settings.get();
+}
+
+QString ImapAccess::cacheDirectory() const
+{
+    return m_cacheDir;
+}
+
+bool ImapAccess::isAuthenticationRejected() const
+{
+    return m_imapModel && m_imapModel->isAuthenticationRejected();
+}
+
+void ImapAccess::reconnect()
+{
+    if (!m_imapModel)
+        return;
+    // The user asking is the only thing which clears a refused password: the account
+    // will ask for one again on the next connection attempt.
+    m_imapModel->setAuthenticationRejected(false);
+    m_imapModel->unsetImapPassword();
+    if (m_netWatcher) {
+        m_netWatcher->setNetworkOnline();
+    }
 }
 
 bool ImapAccess::isConfigured() const

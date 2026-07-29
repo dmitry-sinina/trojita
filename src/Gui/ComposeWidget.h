@@ -34,6 +34,7 @@
 #include "Common/Logging.h"
 #include "Composer/Recipients.h"
 #include "Composer/MessageComposer.h"
+#include "Imap/Model/ImapAccess.h"
 #include "Plugins/AddressbookPlugin.h"
 
 
@@ -116,6 +117,7 @@ private slots:
     void slotAskForFileAttachment();
     void slotAttachFiles(QList<QUrl> urls);
 
+    void slotSenderIdentityChanged();
     void slotUpdateSignature();
     void updateWindowTitle();
 
@@ -138,7 +140,8 @@ signals:
     void logged(const Common::LogKind kind, const QString& source, const QString& message);
 
 private:
-    ComposeWidget(MainWindow *mainWindow, std::shared_ptr<Composer::AbstractComposer> messageComposer, MSA::MSAFactory *msaFactory);
+    ComposeWidget(MainWindow *mainWindow, Imap::ImapAccess *account,
+                  std::shared_ptr<Composer::AbstractComposer> messageComposer, MSA::MSAFactory *msaFactory);
     void setResponseData(const QList<QPair<Composer::RecipientKind, QString> > &recipients, const QString &subject,
                          const QString &body, const QList<QByteArray> &inReplyTo, const QList<QByteArray> &references,
                          const QModelIndex &replyingToMessage);
@@ -198,6 +201,13 @@ private:
     QString m_urlauth;
 
     MainWindow *m_mainWindow;
+    /** @short The account this message is being written on, fixed for the window's life
+
+    Pinned rather than following the main window: a reply started on one account has
+    to keep going out through that account's server even if the user goes off to read
+    something else meanwhile.
+    */
+    Imap::ImapAccess *m_account;
     QSettings *m_settings;
 
     std::shared_ptr<Composer::AbstractComposer> m_composer;

@@ -47,7 +47,50 @@ QString dateTimeToInternalDate(const QDateTime &now);
 
 void migrateSettings(QSettings *settings);
 
+/** @short Move the single configured account's keys below "accounts/<accountId>/"
+
+@p accountId must be the very id that account will use afterwards -- for a named
+profile that is the profile name, not SettingsNames::firstAccountId, or the account
+would come back up unconfigured.
+
+Idempotent on its own; one rung of the migrateAccountLayout() ladder.
+*/
+void migrateSettingsToAccountGroups(QSettings *settings, const QString &accountId);
+
+/** @short Bring the on-disk layout of one account up to accountsSchemaCurrent
+
+A version ladder counted by SettingsNames::accountsSchemaVersion, in the same shape
+as the one SQLCache::open() runs for the cache database: each step upgrades from one
+version to the next and records that it did, so an interrupted run resumes where it
+stopped instead of starting over.
+
+@p legacyCacheDir and @p accountCacheDir may be equal, in which case the cache step
+has nothing to do. Never fatal: a failed step is reported and the ladder still
+records progress, because everything it touches is regenerable.
+*/
+void migrateAccountLayout(QSettings *settings, const QString &accountId,
+                          const QString &legacyCacheDir, const QString &accountCacheDir);
+
+/** @short Move a pre-multi-account on-disk cache into the account's own directory
+
+Before multi-account support the single account's cache lived directly in the cache
+root, which is shared with things that are *not* an account's cache -- the connection
+log and the autosaved drafts. Only what can be positively identified as cache is
+moved: the SQL cache file and the base64-named per-mailbox part directories.
+
+Returns false if anything could not be moved. A cache is regenerable, so callers are
+expected to carry on regardless rather than treat that as fatal.
+*/
+bool migrateCacheToAccountDirectory(const QString &legacyDir, const QString &accountDir);
+
 QModelIndex deproxifiedIndex(const QModelIndex& index);
+
+/** @short The account id of the Imap::Mailbox::Model which ultimately owns @p index
+
+Returns an empty string if the index does not resolve to a Model, or if that Model
+was never associated with an account. See Imap::Mailbox::Model::accountId().
+*/
+QString accountIdOfIndex(const QModelIndex &index);
 
 bool removeRecursively(const QString &dirName);
 

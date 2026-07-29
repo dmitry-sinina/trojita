@@ -1837,6 +1837,12 @@ void Model::setImapPassword(const QString &password)
 {
     m_imapPassword = password;
     m_hasImapPassword = PasswordAvailability::AVAILABLE;
+    // A *different* password is worth trying. Re-offering the one the server already
+    // refused is not, and happens by itself: the password store hands the same value
+    // back every time a connection is attempted.
+    if (password != m_rejectedPassword) {
+        setAuthenticationRejected(false);
+    }
     informTasksAboutNewPassword();
 }
 
@@ -2060,6 +2066,36 @@ void Model::setNumberRefreshInterval(const int interval)
     if (interval == m_periodicMailboxNumbersRefresh->interval())
         return; // QTimer does not check idempotency
     m_periodicMailboxNumbersRefresh->start(interval * 1000);
+}
+
+bool Model::isAuthenticationRejected() const
+{
+    return m_authenticationRejected;
+}
+
+void Model::setAuthenticationRejected(const bool rejected)
+{
+    if (m_authenticationRejected == rejected)
+        return;
+    m_authenticationRejected = rejected;
+    if (rejected) {
+        // Remember what was refused, so the same value coming back does not look like
+        // the user having supplied something new
+        m_rejectedPassword = m_imapPassword;
+    } else {
+        m_rejectedPassword.clear();
+    }
+    emit authenticationRejectedChanged(rejected);
+}
+
+QString Model::accountId() const
+{
+    return m_accountId;
+}
+
+void Model::setAccountId(const QString &accountId)
+{
+    m_accountId = accountId;
 }
 
 }
