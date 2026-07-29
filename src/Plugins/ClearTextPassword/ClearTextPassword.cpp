@@ -32,6 +32,18 @@ static QString imapPassKey, smtpPassKey;
 QString Settings::imapPassKey = QStringLiteral("imap.auth.pass");
 QString Settings::smtpPassKey = QStringLiteral("msa.smtp.auth.pass");
 
+namespace {
+/** @short Scope a password key to the account it belongs to
+
+Two accounts have their own IMAP password, so these cannot stay at the top level.
+The layout matches Common::AccountSettings, which this plugin cannot link against.
+*/
+QString keyFor(const QString &accountId, const QString &key)
+{
+    return QLatin1String("accounts/") + accountId + QLatin1Char('/') + key;
+}
+}
+
 ClearTextPasswordJob::ClearTextPasswordJob(const QString &accountId, const QString &accountType, const QString &password,
     enum Type type, QObject *parent, QSettings *settings) :
     PasswordJob(parent), m_accountId(accountId), m_accountType(accountType), m_password(password), m_type(type), m_settings(settings)
@@ -44,9 +56,9 @@ void ClearTextPasswordJob::doStart()
     switch (m_type) {
     case Request:
         if (m_accountType == QLatin1String("imap")) {
-            password = m_settings->value(Settings::imapPassKey);
+            password = m_settings->value(keyFor(m_accountId, Settings::imapPassKey));
         } else if (m_accountType == QLatin1String("smtp")) {
-            password = m_settings->value(Settings::smtpPassKey);
+            password = m_settings->value(keyFor(m_accountId, Settings::smtpPassKey));
         } else {
             emit error(PasswordJob::UnknownError, tr("This plugin only supports storing of IMAP and SMTP passwords"));
             break;
@@ -60,9 +72,9 @@ void ClearTextPasswordJob::doStart()
 
     case Store:
         if (m_accountType == QLatin1String("imap")) {
-            m_settings->setValue(Settings::imapPassKey, m_password);
+            m_settings->setValue(keyFor(m_accountId, Settings::imapPassKey), m_password);
         } else if (m_accountType == QLatin1String("smtp")) {
-            m_settings->setValue(Settings::smtpPassKey, m_password);
+            m_settings->setValue(keyFor(m_accountId, Settings::smtpPassKey), m_password);
         } else {
             emit error(PasswordJob::UnknownError, tr("This plugin only supports storing of IMAP and SMTP passwords"));
             break;
@@ -72,9 +84,9 @@ void ClearTextPasswordJob::doStart()
 
     case Delete:
         if (m_accountType == QLatin1String("imap")) {
-            m_settings->remove(Settings::imapPassKey);
+            m_settings->remove(keyFor(m_accountId, Settings::imapPassKey));
         } else if (m_accountType == QLatin1String("smtp")) {
-            m_settings->remove(Settings::smtpPassKey);
+            m_settings->remove(keyFor(m_accountId, Settings::smtpPassKey));
         } else {
             emit error(PasswordJob::UnknownError, tr("This plugin only supports storing of IMAP and SMTP passwords"));
             break;

@@ -49,7 +49,14 @@ QString resizedImageAsDataUrl(const QString &fileName, const int extent);
 void messageBoxCritical(QWidget *parent, const QString &title, const QString &message);
 void messageBoxWarning(QWidget *parent, const QString &title, const QString &message);
 
-bool isFromDistinctImapAccount(QDropEvent* de);
+/** @short Does this drop carry Trojitá IMAP data originating in a different process?
+
+Such a payload refers to messages by mailbox name and UID, which only mean something
+relative to the originating account, so it cannot be resolved here. Note that this
+says nothing about *which account* the data came from within this process -- the
+models check that themselves against the account id embedded in the payload.
+*/
+bool isFromAnotherProcess(QDropEvent* de);
 
 QString cssWarningBorder();
 

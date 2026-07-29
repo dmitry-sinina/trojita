@@ -48,8 +48,11 @@ GetAnyConnectionTask::GetAnyConnectionTask(Model *model) :
 
     if (it == model->m_parsers.end()) {
         // We're creating a completely new connection
-        if (model->networkPolicy() == NETWORK_OFFLINE) {
-            // ...but we're offline -> too bad, got to fail
+        if (model->networkPolicy() == NETWORK_OFFLINE || model->isAuthenticationRejected()) {
+            // ...but we're offline, or the server has already refused these
+            // credentials. Reconnecting to present a password which is known to be
+            // wrong only risks getting the account locked out, so treat it exactly
+            // like being offline until the user does something about it.
             newConn = new OfflineConnectionTask(model);
             newConn->addDependentTask(this);
         } else {

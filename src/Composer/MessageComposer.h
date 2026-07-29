@@ -99,6 +99,8 @@ private:
 
     void writeHeaderWithMsgIds(QIODevice *target, const QByteArray &headerName, const QList<QByteArray> &messageIds) const;
 
+    /** @short Read the leading account id of a drop payload and check it is ours */
+    bool validateDropAccount(QDataStream &stream) const;
     bool validateDropImapMessage(QDataStream &stream, QString &mailbox, uint &uidValidity, QList<uint> &uids) const;
     bool validateDropImapPart(QDataStream &stream, QString &mailbox, uint &uidValidity, uint &uid, QByteArray &trojitaPath) const;
     bool dropImapMessage(QDataStream &stream);

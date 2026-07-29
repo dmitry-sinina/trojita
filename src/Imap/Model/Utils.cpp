@@ -32,8 +32,11 @@
 #include <QSslKey>
 #include <QSysInfo>
 
+#include "Common/AccountSettings.h"
 #include "Common/Paths.h"
 #include "Common/SettingsNames.h"
+#include "Imap/Model/AccountsTreeModel.h"
+#include "Imap/Model/Model.h"
 #include "Imap/Model/NetworkPolicy.h"
 
 #ifdef TROJITA_MOBILITY_SYSTEMINFO
@@ -411,16 +414,210 @@ void migrateSettings(QSettings *settings)
         settings->setValue(Common::SettingsNames::interopRevealVersions, QVariant(false));
         settings->remove(obsImapEnableId);
     }
+
+    // NOTE: everything above speaks the flat, pre-multi-account layout, so all of it
+    // has to finish before migrateAccountLayout() moves anything out of that layout.
+    // ImapAccess calls the two in that order.
+}
+
+void migrateSettingsToAccountGroups(QSettings *settings, const QString &accountId)
+{
+    using Common::SettingsNames;
+
+    // No version check here: this is one rung of the migrateAccountLayout() ladder,
+    // which owns the counter. It is idempotent on its own anyway -- once a key has
+    // been moved there is no longer a flat one to find.
+
+    // Everything the single configured account owns moves below
+    // "accounts/<accountId>/". For the default profile that id is account-0, which is
+    // what UiUtils::PasswordWatcher has always handed to the password plugins, so a
+    // password kept by the keychain plugin still resolves and the cleartext plugin's
+    // own two keys travel along here. For a named profile it is the profile name.
+    const QString prefix = Common::AccountSettings::groupFor(accountId) + QLatin1Char('/');
+
+    for (const auto &key : SettingsNames::perAccountKeys()) {
+        if (!settings->contains(key))
+            continue;
+        const QString target = prefix + key;
+        // Never clobber an already-migrated value: migrateSettings() runs more than
+        // once per start (MainWindow and ImapAccess both call it), and a half-written
+        // migration from a previous run must not be undone by a stale flat key.
+        if (!settings->contains(target))
+            settings->setValue(target, settings->value(key));
+        settings->remove(key);
+    }
+}
+
+namespace {
+
+/** @short Is this the name DiskPartCache gives to one mailbox's directory?
+
+Those are base64 of the mailbox name (DiskPartCache::dirForMailbox), so anything
+which does not decode cleanly is something else -- "Drafts" and
+"trojita-connection-log" among them -- and must be left where it is.
+*/
+bool looksLikeMailboxPartDir(const QString &name)
+{
+    if (name.isEmpty() || name.size() % 4 != 0)
+        return false;
+    auto decoded = QByteArray::fromBase64Encoding(name.toUtf8(), QByteArray::AbortOnBase64DecodingErrors);
+    return decoded.decodingStatus == QByteArray::Base64DecodingStatus::Ok && !decoded.decoded.isEmpty();
+}
+
+/** @short Move one entry, treating "it was not there" as success */
+bool moveIfPresent(const QString &from, const QString &to, bool *anyFailed)
+{
+    if (!QFileInfo::exists(from))
+        return true;
+    if (QFileInfo::exists(to)) {
+        // Something is already there; the account directory wins and the leftover is
+        // left alone for the user to look at rather than silently deleted.
+        qDebug() << "Cache migration: refusing to overwrite" << to;
+        *anyFailed = true;
+        return false;
+    }
+    if (!QFile::rename(from, to)) {
+        qDebug() << "Cache migration: cannot move" << from << "to" << to;
+        *anyFailed = true;
+        return false;
+    }
+    return true;
+}
+
+}
+
+void migrateAccountLayout(QSettings *settings, const QString &accountId,
+                          const QString &legacyCacheDir, const QString &accountCacheDir)
+{
+    using Common::SettingsNames;
+
+    int version = settings->value(SettingsNames::accountsSchemaVersion, 0).toInt();
+
+    if (version < 1) {
+        migrateSettingsToAccountGroups(settings, accountId);
+        version = 1;
+        settings->setValue(SettingsNames::accountsSchemaVersion, version);
+    }
+
+    if (version < 2) {
+        // Not checked: a cache is regenerable, so a failure here must not stop the
+        // ladder and strand the user on an old version forever.
+        migrateCacheToAccountDirectory(legacyCacheDir, accountCacheDir);
+        version = 2;
+        settings->setValue(SettingsNames::accountsSchemaVersion, version);
+    }
+
+    if (version < 3) {
+        // Record the one account this configuration has always had, so that from here
+        // on the set of accounts is read from the registry rather than assumed. A
+        // brand new profile lands here too, which is how its first account gets
+        // registered.
+        if (!settings->contains(SettingsNames::accountsList)) {
+            settings->setValue(SettingsNames::accountsList, QStringList({accountId}));
+        }
+        if (!settings->contains(SettingsNames::accountsNextId)) {
+            // Seed the id counter past what this account already occupies. Without
+            // this it starts at zero while account-0 exists, so removing that account
+            // and adding another would hand the same id -- and with it the same cache
+            // directory and password-store entries -- straight back out.
+            settings->setValue(SettingsNames::accountsNextId,
+                               accountId == SettingsNames::firstAccountId ? 1 : 0);
+        }
+        version = 3;
+        settings->setValue(SettingsNames::accountsSchemaVersion, version);
+    }
+
+    if (version < 4) {
+        // Identities move into the account which owns them: choosing one when sending
+        // is what picks the account, so a single global list cannot express that.
+        // A QSettings array is a set of keys under one prefix, so move them all.
+        const QString from = SettingsNames::identitiesKey + QLatin1Char('/');
+        const QString to = Common::AccountSettings::groupFor(accountId) + QLatin1Char('/')
+                + SettingsNames::identitiesKey + QLatin1Char('/');
+        for (const auto &key : settings->allKeys()) {
+            if (!key.startsWith(from))
+                continue;
+            const QString target = to + key.mid(from.size());
+            if (!settings->contains(target))
+                settings->setValue(target, settings->value(key));
+            settings->remove(key);
+        }
+        version = 4;
+        settings->setValue(SettingsNames::accountsSchemaVersion, version);
+    }
+
+    if (version != SettingsNames::accountsSchemaCurrent) {
+        // Downgrades are not supported, but they must not destroy anything either:
+        // say so and leave the configuration exactly as it is.
+        qDebug() << "Settings were written by a newer Trojita (account layout version"
+                 << version << "> " << SettingsNames::accountsSchemaCurrent << "), leaving them alone";
+        return;
+    }
+
+    settings->sync();
+}
+
+bool migrateCacheToAccountDirectory(const QString &legacyDir, const QString &accountDir)
+{
+    if (legacyDir == accountDir)
+        return true;
+
+    QDir legacy(legacyDir);
+    if (!legacy.exists())
+        return true;
+
+    // Nothing to do unless a cache is actually sitting there
+    const QString sqlCacheName = QStringLiteral("imap.cache.sqlite");
+    QStringList partDirs;
+    for (const auto &entry : legacy.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (looksLikeMailboxPartDir(entry))
+            partDirs << entry;
+    }
+    if (!QFileInfo::exists(legacyDir + sqlCacheName) && partDirs.isEmpty())
+        return true;
+
+    if (!QDir().mkpath(accountDir)) {
+        qDebug() << "Cache migration: cannot create" << accountDir;
+        return false;
+    }
+
+    bool anyFailed = false;
+    // The SQLite journal/WAL siblings have to travel with the database or it is
+    // left in an inconsistent state
+    for (const auto &suffix : {QString(), QStringLiteral("-journal"), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+        moveIfPresent(legacyDir + sqlCacheName + suffix, accountDir + sqlCacheName + suffix, &anyFailed);
+    }
+    for (const auto &dir : partDirs) {
+        moveIfPresent(legacyDir + dir, accountDir + dir, &anyFailed);
+    }
+    return !anyFailed;
 }
 
 /** @short Return the matching QModelIndex after stripping all proxy layers */
 QModelIndex deproxifiedIndex(const QModelIndex& index)
 {
     QModelIndex res = index;
-    while (const QAbstractProxyModel *proxy = qobject_cast<const QAbstractProxyModel *>(res.model())) {
-        res = proxy->mapToSource(res);
+    while (res.isValid()) {
+        if (const auto *proxy = qobject_cast<const QAbstractProxyModel *>(res.model())) {
+            res = proxy->mapToSource(res);
+        } else if (const auto *accounts = qobject_cast<const Mailbox::AccountsTreeModel *>(res.model())) {
+            // AccountsTreeModel cannot be a QAbstractProxyModel -- that class has
+            // exactly one source model and this one merges several -- so it needs its
+            // own case here. Without it the loop would simply not enter and hand back
+            // an index belonging to the composite, which every caller would then
+            // misinterpret as one of Imap::Mailbox::Model's own.
+            res = accounts->mapToSource(res);
+        } else {
+            break;
+        }
     }
     return res;
+}
+
+QString accountIdOfIndex(const QModelIndex &index)
+{
+    auto *model = qobject_cast<const Mailbox::Model *>(deproxifiedIndex(index).model());
+    return model ? model->accountId() : QString();
 }
 
 /** @short Recursively removes a directory and all its contents

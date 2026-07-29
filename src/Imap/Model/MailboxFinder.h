@@ -31,6 +31,7 @@
 #define TROJITA_IMAP_MAILBOXFINDER_H
 
 #include <QModelIndex>
+#include <QPersistentModelIndex>
 #include <QSet>
 
 namespace Imap {
@@ -58,6 +59,14 @@ class MailboxFinder : public QObject
 public:
     MailboxFinder(QObject *parent, QAbstractItemModel *model);
 
+    /** @short Search below @p root rather than from the top of the model
+
+    Needed once several accounts share one tree: there the top-level rows are the
+    accounts, and a mailbox name only means something relative to one of them --
+    two accounts routinely have an INBOX each.
+    */
+    void setSearchRoot(const QModelIndex &root);
+
     /** @short Specify an interest in obtaining an index for this mailbox */
     void addMailbox(const QString &mailbox);
 
@@ -75,6 +84,8 @@ private slots:
 private:
     QAbstractItemModel *m_model;
     QSet<QString> m_pending;
+    /** @short Where checkArrivals() starts walking; invalid means the model root */
+    QPersistentModelIndex m_searchRoot;
 };
 
 }

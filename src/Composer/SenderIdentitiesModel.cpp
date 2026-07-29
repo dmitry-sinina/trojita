@@ -165,12 +165,12 @@ void SenderIdentitiesModel::removeIdentityAt(const int position)
     endRemoveRows();
 }
 
-void SenderIdentitiesModel::loadFromSettings(QSettings &s)
+void SenderIdentitiesModel::loadFromSettings(QSettings &s, const QString &prefix)
 {
     beginResetModel();
     m_identities.clear();
 
-    int num = s.beginReadArray(Common::SettingsNames::identitiesKey);
+    int num = s.beginReadArray(prefix + Common::SettingsNames::identitiesKey);
     // The new format with multiple identities
     for (int i = 0; i < num; ++i) {
         s.setArrayIndex(i);
@@ -184,9 +184,9 @@ void SenderIdentitiesModel::loadFromSettings(QSettings &s)
     endResetModel();
 }
 
-void SenderIdentitiesModel::saveToSettings(QSettings &s) const
+void SenderIdentitiesModel::saveToSettings(QSettings &s, const QString &prefix) const
 {
-    s.beginWriteArray(Common::SettingsNames::identitiesKey);
+    s.beginWriteArray(prefix + Common::SettingsNames::identitiesKey);
     for (int i = 0; i < m_identities.size(); ++i) {
         s.setArrayIndex(i);
         s.setValue(Common::SettingsNames::realNameKey, m_identities[i].realName);

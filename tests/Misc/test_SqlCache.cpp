@@ -22,6 +22,7 @@
 
 #include <QTest>
 #include "test_SqlCache.h"
+#include <QTemporaryDir>
 #include "Imap/Model/SQLCache.h"
 
 Q_DECLARE_METATYPE(QList<Imap::Mailbox::MailboxMetadata>)
@@ -47,6 +48,55 @@ void TestSqlCache::initTestCase()
     cache = std::make_shared<Imap::Mailbox::SQLCache>();
     cache->setErrorHandler([this](const QString &e) { this->errorLog.push_back(e); });
     QCOMPARE(cache->open(QLatin1String("meh"), QLatin1String(":memory:")), true);
+}
+
+void TestSqlCache::testTwoCachesCoexist()
+{
+    using namespace Imap::Mailbox;
+
+    // Exactly what two accounts do: separate files, and -- crucially -- separate
+    // connection names
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    std::vector<QString> errorsA, errorsB;
+
+    auto cacheA = std::make_shared<SQLCache>();
+    cacheA->setErrorHandler([&errorsA](const QString &e) { errorsA.push_back(e); });
+    QVERIFY(cacheA->open(QStringLiteral("trojita-imap-cache-account-0"),
+                         dir.filePath(QStringLiteral("a.sqlite"))));
+
+    QList<MailboxMetadata> mailboxesA;
+    mailboxesA << MailboxMetadata(QStringLiteral("INBOX"), QStringLiteral("."), QStringList());
+    cacheA->setChildMailboxes(QString(), mailboxesA);
+    QVERIFY(cacheA->childMailboxesFresh(QString()));
+
+    // Opening the second one is what used to pull the rug from under the first
+    auto cacheB = std::make_shared<SQLCache>();
+    cacheB->setErrorHandler([&errorsB](const QString &e) { errorsB.push_back(e); });
+    QVERIFY(cacheB->open(QStringLiteral("trojita-imap-cache-account-1"),
+                         dir.filePath(QStringLiteral("b.sqlite"))));
+
+    QList<MailboxMetadata> mailboxesB;
+    mailboxesB << MailboxMetadata(QStringLiteral("Archive"), QStringLiteral("."), QStringList());
+    cacheB->setChildMailboxes(QString(), mailboxesB);
+
+    // The first cache still works -- this is the regression: it used to fail with
+    // "Parameter count mismatch" and disable itself
+    QVERIFY(cacheA->childMailboxesFresh(QString()));
+    QCOMPARE(cacheA->childMailboxes(QString()), mailboxesA);
+    // ...and the two see their own data, not each other's
+    QCOMPARE(cacheB->childMailboxes(QString()), mailboxesB);
+
+    if (!errorsA.empty())
+        QCOMPARE(errorsA[0], QString());
+    if (!errorsB.empty())
+        QCOMPARE(errorsB[0], QString());
+
+    // Tearing one down must leave the other usable: SQLCache removes the connection
+    // it registered, which with a shared name would have taken the survivor's too
+    cacheB.reset();
+    QVERIFY(cacheA->childMailboxesFresh(QString()));
+    QCOMPARE(cacheA->childMailboxes(QString()), mailboxesA);
 }
 
 void TestSqlCache::cleanupTestCase()

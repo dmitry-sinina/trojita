@@ -330,6 +330,13 @@ bool OpenConnectionTask::handleStateHelper(const Imap::Responses::State *const r
                 }
 
                 model->setImapAuthError(message);
+                // UNAVAILABLE says the server is temporarily unable to authenticate
+                // anyone, which is not a statement about *our* credentials. Everything
+                // else here is the server refusing what we sent, and retrying it can
+                // only get the account locked out.
+                if (resp->respCode != Responses::UNAVAILABLE) {
+                    model->setAuthenticationRejected(true);
+                }
                 EMIT_LATER(model, authAttemptFailed, Q_ARG(QString, message));
 
                 model->m_imapPassword.clear();

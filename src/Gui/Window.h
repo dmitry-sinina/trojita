@@ -26,11 +26,18 @@
 #include <QMainWindow>
 #include <QModelIndex>
 #include <QPointer>
+#include <QConcatenateTablesProxyModel>
+#include <QHash>
+#include <QSet>
 #include <QSystemTrayIcon>
 
 #include "configure.cmake.h"
+#include "Common/AccountSettings.h"
 #include "Composer/Recipients.h"
 #include "Imap/ConnectionState.h"
+#include "Imap/Model/AccountsManager.h"
+#include "Imap/Model/AccountsTreeModel.h"
+#include "Imap/Model/ImapAccess.h"
 #include "Imap/Model/Cache.h"
 #include "MessageActionHandler.h"
 
@@ -103,16 +110,104 @@ public:
 
     Imap::Mailbox::Model *imapModel() const;
 
-    Composer::SenderIdentitiesModel *senderIdentitiesModel() { return m_senderIdentities; }
+    /** @short Every account's identities in one flat list, for the From dropdown
+
+    Which account a row belongs to is recovered with accountForIdentity(); that is
+    what makes picking a From address enough to know where the mail goes out.
+    */
+    QAbstractItemModel *allSenderIdentities() { return m_allSenderIdentities; }
+    /** @short The identities owned by @p accountId */
+    Composer::SenderIdentitiesModel *senderIdentitiesModel(const QString &accountId);
+    /** @short Give @p accountId an identities model if it has none yet
+
+    Called for every account at startup and for each one created afterwards, so that
+    "the account exists" and "its identities can be edited" are never out of step.
+    */
+    void adoptIdentitiesOf(const QString &accountId);
+    /** @short Put every account's identities back to what is on disk */
+    void reloadIdentitiesFromSettings();
+    /** @short The identities of the account currently being shown
+
+    For the reply logic, which reasons about the message on screen and therefore
+    about the account that message belongs to.
+    */
+    Composer::SenderIdentitiesModel *senderIdentitiesModel();
+    /** @short The account owning the identity at @p row of allSenderIdentities() */
+    Imap::ImapAccess *accountForIdentity(const QModelIndex &index) const;
     Imap::Mailbox::FavoriteTagsModel *favoriteTagsModel() { return m_favoriteTags; }
     Plugins::PluginManager *pluginManager() { return m_pluginManager; }
     QSettings *settings() const { return m_settings; }
-    MSA::MSAFactory *msaFactory();
+    /** @short Settings of the account currently being shown
 
-    // FIXME: this should be changed to some wrapper when support for multiple accounts is available
+    Valid only once m_imapAccess exists, i.e. everywhere except very early in the
+    constructor. Use settings() for anything which belongs to the application
+    rather than to one account.
+    */
+    /** @short Settings of the account being shown, or nullptr when none is configured */
+    Common::AccountSettings *accountSettings() const { return m_imapAccess ? m_imapAccess->settings() : nullptr; }
+    /** @short Build a mail submission agent for @p account
+
+    Per account, because which server outgoing mail goes through, and which
+    credentials it uses, are properties of the account -- not of whichever one the
+    window happens to be showing when the composer is opened.
+    */
+    MSA::MSAFactory *msaFactory(Imap::ImapAccess *account);
+
+    /** @short The account currently being shown
+
+    Only one account is displayed for now, even though AccountsManager may hold
+    several; the tree which shows all of them at once is still to come.
+    */
     Imap::ImapAccess *imapAccess() const;
+    /** @short Is any account configured at all?
+
+    False after the user deletes the last one. Everything which needs an account to
+    mean anything is disabled in that state -- see updateActionsOnlineOffline().
+    */
+    bool hasAccount() const { return m_imapAccess != nullptr; }
+    Imap::AccountsManager *accountsManager() const { return m_accountsManager; }
+
+    /** @short The account which owns @p index, or nullptr if it resolves to none
+
+    Works for an index from any of the models, because Imap::deproxifiedIndex()
+    knows how to walk both the per-account proxy chains and AccountsTreeModel, and
+    every model is parented to its ImapAccess.
+    */
+    Imap::ImapAccess *accountForIndex(const QModelIndex &index) const;
+    /** @short The Imap::Mailbox::Model behind @p index, or nullptr
+
+    Use this instead of imapModel() for anything driven by a selection: with several
+    accounts in one tree the selected item need not belong to the shown account, and
+    handing such an index to the wrong Model resolves it against the wrong tree.
+    */
+    Imap::Mailbox::Model *imapModelForIndex(const QModelIndex &index) const;
 
     void enableLoggingToDisk();
+
+    /** @short Wire up the signals which must be live for *every* account
+
+    Authentication, SSL decisions, errors and the protocol log all have to work
+    whether or not the account is the one being shown; only the message list and
+    friends follow the current account.
+    */
+    void connectAccountSignals(Imap::ImapAccess *account);
+
+    /** @short Show a different account: rebind everything which follows the current one
+
+    Safe to call with the account already shown; it simply rebinds. Everything wired
+    here uses m_currentAccountBindings as its context object, so the previous
+    account's connections are dropped wholesale rather than one at a time.
+    */
+    void setCurrentAccount(Imap::ImapAccess *account);
+
+    /** @short Let go of an account which is about to be deleted
+
+    Connected to AccountsManager::accountAboutToBeRemoved, which fires while the
+    account is still whole. Everything the window holds on its behalf -- the current
+    bindings, its branch of the tree, its proxy, its protocol-log registration --
+    has to go before its models do.
+    */
+    void forgetAccount(const QString &accountId);
 
     static QWidget *messageSourceWidget(const QModelIndex &message);
 
@@ -131,6 +226,13 @@ private slots:
     void slotReloadMboxList();
     void slotResyncMbox();
     void alertReceived(const QString &message);
+    /** @short Apply a network policy the user asked for, to every account
+
+    The switch says what connectivity *the user* has, not what one account is doing,
+    so it applies to all of them at once -- and, crucially, nothing but the user
+    moves it. See D6 in docs/multiaccount.md.
+    */
+    void setDesiredNetworkPolicy(const Imap::Mailbox::NetworkPolicy policy);
     void networkPolicyOffline();
     void networkPolicyExpensive();
     void networkPolicyOnline();
@@ -140,9 +242,10 @@ private slots:
     void imapError(const QString &message);
     void networkError(const QString &message);
     void cacheError(const QString &message);
-    void authenticationRequested();
-    void authenticationContinue(const QString &pass, const QString &errorMessage = QString());
-    void checkSslPolicy();
+    void authenticationRequested(Imap::ImapAccess *account);
+    void authenticationContinue(Imap::ImapAccess *account, const QString &pass,
+                                const QString &errorMessage = QString());
+    void checkSslPolicy(Imap::ImapAccess *account);
     void slotManageContact(const QUrl &url);
     void slotEditDraft();
     void slotReplyTo();
@@ -170,6 +273,12 @@ private slots:
     void slotCreateTopMailbox();
     void slotDeleteCurrentMailbox();
     void handleTrayIconChange();
+    /** @short Unread messages in @p account, honouring its own watched-folders setting
+
+    Sets @p anyMailboxes when the account actually has a mailbox list to count, so an
+    account which has not synced yet contributes nothing rather than a confident zero.
+    */
+    int unreadMessageCount(Imap::ImapAccess *account, bool *anyMailboxes) const;
     void slotSubscribeCurrentMailbox();
     void slotShowOnlySubscribed();
     void updateMessageFlags();
@@ -254,11 +363,28 @@ private:
 
     QModelIndexList translatedSelection() const;
 
+    Imap::AccountsManager *m_accountsManager;
     Imap::ImapAccess *m_imapAccess;
+    /** @short Context object owning every connection which follows the current account
 
-    Imap::Mailbox::PrettyMailboxModel *prettyMboxModel;
+    Deleting it drops them all at once, which is far less error-prone than
+    remembering to undo each connection by hand when the account changes.
+    */
+    QObject *m_currentAccountBindings;
+
+    /** @short The mailbox trees of every account, merged under per-account roots */
+    Imap::Mailbox::AccountsTreeModel *m_accountsTreeModel;
+    /** @short One per account, feeding that account's branch of m_accountsTreeModel
+
+    A list rather than a single pointer because "show only subscribed" is a global
+    preference and has to reach every account's branch, not just the shown one.
+    */
+    QList<Imap::Mailbox::PrettyMailboxModel *> m_prettyMboxModels;
     Imap::Mailbox::PrettyMsgListModel *prettyMsgListModel;
-    Composer::SenderIdentitiesModel *m_senderIdentities;
+    /** @short One per account; identities belong to the account they send through */
+    QHash<QString, Composer::SenderIdentitiesModel *> m_senderIdentities;
+    /** @short All of the above, flattened for the composer's From dropdown */
+    QConcatenateTablesProxyModel *m_allSenderIdentities;
     Imap::Mailbox::FavoriteTagsModel *m_favoriteTags;
 
     MailBoxTreeView *mboxTree;
@@ -374,7 +500,12 @@ private:
     TaskProgressIndicator *busyParsersIndicator;
     QToolButton *networkIndicator;
 
-    bool m_ignoreStoredPassword;
+    /** @short Accounts whose stored password was just rejected, by id
+
+    Per account: one account's bad password must not make every other account
+    prompt instead of using its own perfectly good stored one.
+    */
+    QSet<QString> m_ignoreStoredPassword;
 
     QSettings *m_settings;
     Plugins::PluginManager *m_pluginManager;

@@ -29,6 +29,7 @@
 #include "Gui/MailBoxTreeView.h"
 #include "Gui/Util.h"
 #include "Imap/Model/ItemRoles.h"
+#include "Imap/Model/AccountsTreeModel.h"
 #include "Imap/Model/MailboxFinder.h"
 #include "Imap/Model/DragAndDrop.h"
 #include "UiUtils/IconLoader.h"
@@ -37,7 +38,7 @@ namespace Gui {
 
 MailBoxTreeView::MailBoxTreeView(QWidget *parent, QSettings *settings)
     : QTreeView(parent)
-    , m_mailboxFinder(nullptr), m_settings(settings)
+    , m_settings(settings)
 {
     setUniformRowHeights(true);
     setContextMenuPolicy(Qt::CustomContextMenu);
@@ -51,16 +52,24 @@ MailBoxTreeView::MailBoxTreeView(QWidget *parent, QSettings *settings)
 
     // Track expansion/collapsing so that we remember this state despite the asynchronous nature of mailbox loading
     connect(this, &QTreeView::expanded, this, [this](const QModelIndex &what) {
-        auto name = what.data(Imap::Mailbox::RoleMailboxName).toString();
-        if (!m_desiredExpansionState.contains(name)) {
-            m_desiredExpansionState.insert(name);
-            emit mailboxExpansionChanged(m_desiredExpansionState.values());
+        if (what.data(Imap::Mailbox::RoleIsAccountRoot).toBool())
+            return; // an account is not a mailbox; whether it is unfolded is not tracked here
+        const auto accountId = what.data(Imap::Mailbox::RoleAccountId).toString();
+        const auto name = what.data(Imap::Mailbox::RoleMailboxName).toString();
+        auto &names = m_desiredExpansionState[accountId];
+        if (!names.contains(name)) {
+            names.insert(name);
+            emit mailboxExpansionChanged(accountId, names.values());
         }
     });
     connect(this, &QTreeView::collapsed, this, [this](const QModelIndex &what) {
-        auto name = what.data(Imap::Mailbox::RoleMailboxName).toString();
-        if (m_desiredExpansionState.remove(name)) {
-            emit mailboxExpansionChanged(m_desiredExpansionState.values());
+        if (what.data(Imap::Mailbox::RoleIsAccountRoot).toBool())
+            return;
+        const auto accountId = what.data(Imap::Mailbox::RoleAccountId).toString();
+        const auto name = what.data(Imap::Mailbox::RoleMailboxName).toString();
+        auto &names = m_desiredExpansionState[accountId];
+        if (names.remove(name)) {
+            emit mailboxExpansionChanged(accountId, names.values());
         }
     });
 }
@@ -71,18 +80,15 @@ The MailboxFinder has to be kept up-to-speed about these changes.
 */
 void MailBoxTreeView::setModel(QAbstractItemModel *model)
 {
-    delete m_mailboxFinder;
-    m_mailboxFinder = nullptr;
-
+    if (this->model()) {
+        disconnect(this->model(), nullptr, this, nullptr);
+    }
     if (model) {
-        m_mailboxFinder = new Imap::Mailbox::MailboxFinder(this, model);
-        connect(m_mailboxFinder, &Imap::Mailbox::MailboxFinder::mailboxFound,
-                this, [this](const QString &, const QModelIndex &index) {
-            expand(index);
-        });
         connect(model, &QAbstractItemModel::layoutChanged, this, &MailBoxTreeView::resetWatchedMailboxes);
         connect(model, &QAbstractItemModel::rowsRemoved, this, &MailBoxTreeView::resetWatchedMailboxes);
         connect(model, &QAbstractItemModel::modelReset, this, &MailBoxTreeView::resetWatchedMailboxes);
+        // Accounts arrive as top-level rows, and each needs a finder of its own
+        connect(model, &QAbstractItemModel::rowsInserted, this, &MailBoxTreeView::resetWatchedMailboxes);
     }
     QTreeView::setModel(model);
     resetWatchedMailboxes();
@@ -128,7 +134,7 @@ void MailBoxTreeView::dragMoveEvent(QDragMoveEvent *event)
 */
 void MailBoxTreeView::dropEvent(QDropEvent *event)
 {
-    if (Gui::Util::isFromDistinctImapAccount(event)) {
+    if (Gui::Util::isFromAnotherProcess(event)) {
         event->ignore();
         return;
     }
@@ -160,7 +166,7 @@ void MailBoxTreeView::dropEvent(QDropEvent *event)
 
 void MailBoxTreeView::dragEnterEvent(QDragEnterEvent *event)
 {
-    if (Gui::Util::isFromDistinctImapAccount(event)) {
+    if (Gui::Util::isFromAnotherProcess(event)) {
         event->ignore();
         return;
     }
@@ -172,19 +178,48 @@ void MailBoxTreeView::dragEnterEvent(QDragEnterEvent *event)
 The mailboxes might appear and disappear at any time, so let's make sure that
 they are properly expanded/collapsed once they pop in.
 */
-void MailBoxTreeView::setDesiredExpansion(const QStringList &mailboxNames)
+void MailBoxTreeView::setDesiredExpansion(const QString &accountId, const QStringList &mailboxNames)
 {
-    m_desiredExpansionState = QSet<QString>(mailboxNames.begin(), mailboxNames.end());
+    m_desiredExpansionState[accountId] = QSet<QString>(mailboxNames.begin(), mailboxNames.end());
     resetWatchedMailboxes();
 }
 
-/** @short Ensure that we watch stuff that we need to watch */
+/** @short Ensure that we watch stuff that we need to watch
+
+One MailboxFinder per account, each rooted at that account's own item: searching from
+the top of the tree would only ever see the accounts, whose names are not mailbox
+names, and a name found in the wrong account would expand the wrong row.
+*/
 void MailBoxTreeView::resetWatchedMailboxes()
 {
-    if (m_mailboxFinder) {
-        for (const auto &mailbox: m_desiredExpansionState) {
-            m_mailboxFinder->addMailbox(mailbox);
+    qDeleteAll(m_mailboxFinders);
+    m_mailboxFinders.clear();
+
+    if (!model())
+        return;
+
+    auto watch = [this](const QString &accountId, const QModelIndex &searchRoot) {
+        auto *finder = new Imap::Mailbox::MailboxFinder(this, model());
+        if (searchRoot.isValid())
+            finder->setSearchRoot(searchRoot);
+        connect(finder, &Imap::Mailbox::MailboxFinder::mailboxFound,
+                this, [this](const QString &, const QModelIndex &index) {
+            expand(index);
+        });
+        m_mailboxFinders.insert(accountId, finder);
+        for (const auto &mailbox: m_desiredExpansionState.value(accountId)) {
+            finder->addMailbox(mailbox);
         }
+    };
+
+    if (auto *accounts = qobject_cast<Imap::Mailbox::AccountsTreeModel *>(model())) {
+        for (int i = 0; i < accounts->rowCount(); ++i) {
+            const QModelIndex accountRoot = accounts->index(i, 0);
+            watch(accounts->accountIdFor(accountRoot), accountRoot);
+        }
+    } else {
+        // Anything which is not the composite has no accounts to speak of
+        watch(QString(), QModelIndex());
     }
 }
 

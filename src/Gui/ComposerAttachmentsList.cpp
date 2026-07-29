@@ -95,7 +95,7 @@ void ComposerAttachmentsList::startDrag(Qt::DropActions da)
 
 void ComposerAttachmentsList::dragEnterEvent(QDragEnterEvent *de)
 {
-    if (Gui::Util::isFromDistinctImapAccount(de)) {
+    if (Gui::Util::isFromAnotherProcess(de)) {
         de->ignore();
         return;
     }
@@ -113,7 +113,7 @@ void ComposerAttachmentsList::dragLeaveEvent(QDragLeaveEvent *de)
 
 void ComposerAttachmentsList::dropEvent(QDropEvent* de)
 {
-    if (Gui::Util::isFromDistinctImapAccount(de)) {
+    if (Gui::Util::isFromAnotherProcess(de)) {
         de->ignore();
         return;
     }

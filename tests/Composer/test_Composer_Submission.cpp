@@ -60,6 +60,9 @@ void ComposerSubmissionTest::init()
 
     m_msaFactory = new MSA::FakeFactory();
     QString accountId = QStringLiteral("fake_account");
+    // Drag & drop payloads carry this and every reader checks it before trusting
+    // the mailbox name which follows
+    model->setAccountId(accountId);
     m_composer = std::make_shared<Composer::MessageComposer>(model);
     m_submission = new Composer::Submission(this, m_composer, model, m_msaFactory, accountId);
 
@@ -372,13 +375,57 @@ void ComposerSubmissionTest::helperMissingAttachment(bool save, bool burl, bool 
     justKeepTask();
 }
 
+/** @short Two accounts routinely have a mailbox of the same name, so a payload which
+came from a different account must never be resolved against this composer's model */
+void ComposerSubmissionTest::testDropFromAnotherAccountRejected()
+{
+    const QString foreign = QStringLiteral("some_other_account");
+    QVERIFY(foreign != model->accountId());
+
+    {
+        // A whole message, named exactly like one which does exist here
+        QScopedPointer<QMimeData> mimeData(new QMimeData());
+        QByteArray encodedData;
+        QDataStream stream(&encodedData, QIODevice::WriteOnly);
+        stream.setVersion(QDataStream::Qt_4_6);
+        stream << foreign << QStringLiteral("a") << uidValidityA << (QList<uint>() << uidMapA[0]);
+        mimeData->setData(Imap::MimeTypes::xTrojitaMessageList, encodedData);
+        QCOMPARE(m_composer->dropMimeData(mimeData.data(), Qt::CopyAction, 0, 0, QModelIndex()), false);
+    }
+
+    {
+        // ...and a single part of one
+        QScopedPointer<QMimeData> mimeData(new QMimeData());
+        QByteArray encodedData;
+        QDataStream stream(&encodedData, QIODevice::WriteOnly);
+        stream.setVersion(QDataStream::Qt_4_6);
+        stream << foreign << QStringLiteral("a") << uidValidityA << uidMapA[0] << QByteArrayLiteral("1");
+        mimeData->setData(Imap::MimeTypes::xTrojitaImapPart, encodedData);
+        QCOMPARE(m_composer->dropMimeData(mimeData.data(), Qt::CopyAction, 0, 0, QModelIndex()), false);
+    }
+
+    // Nothing was attached by either attempt
+    QCOMPARE(m_composer->rowCount(QModelIndex()), 0);
+
+    // ...while the very same payload with our own account id is accepted
+    helperAttachImapMessage(uidMapA[0]);
+    QCOMPARE(m_composer->rowCount(QModelIndex()), 1);
+
+    // Accepting the drop kicks off a body preload; drain whatever it queued so the
+    // test does not leave the fake socket dirty. Neither its contents nor its timing
+    // are this test's concern -- the assertions above are.
+    for (int i = 0; i < 5; ++i)
+        QCoreApplication::processEvents();
+    SOCK->writtenStuff();
+}
+
 void ComposerSubmissionTest::helperAttachImapPart(const int row, const QByteArray mimePart)
 {
     QScopedPointer<QMimeData> mimeData(new QMimeData());
     QByteArray encodedData;
     QDataStream stream(&encodedData, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_4_6);
-    stream << QStringLiteral("a") << uidValidityA << uidMapA[row] << mimePart;
+    stream << model->accountId() << QStringLiteral("a") << uidValidityA << uidMapA[row] << mimePart;
     mimeData->setData(Imap::MimeTypes::xTrojitaImapPart, encodedData);
     auto partIndex = Imap::Network::MsgPartNetAccessManager::pathToPart(msgListA.model()->index(row, 0, msgListA), mimePart);
     QVERIFY(partIndex.isValid());
@@ -392,7 +439,7 @@ void ComposerSubmissionTest::helperAttachImapMessage(const uint uid)
     QByteArray encodedData;
     QDataStream stream(&encodedData, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_4_6);
-    stream << QStringLiteral("a") << uidValidityA << (QList<uint>() << uid);
+    stream << model->accountId() << QStringLiteral("a") << uidValidityA << (QList<uint>() << uid);
     mimeData->setData(Imap::MimeTypes::xTrojitaMessageList, encodedData);
     QCOMPARE(m_composer->dropMimeData(mimeData.data(), Qt::CopyAction, 0, 0, QModelIndex()), true);
 }

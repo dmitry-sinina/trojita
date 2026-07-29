@@ -63,9 +63,15 @@ public:
     void moveIdentity(const int from, const int to);
 
     /** @short Replace the contents of this model by data read from a QSettings instance */
-    void loadFromSettings(QSettings &s);
+    /** @short Load the identities of one account
+
+    @p prefix is that account's group, e.g. "accounts/account-0/". Identities belong
+    to an account: picking one when sending is what says which account the mail goes
+    out through, so they cannot be a single global list.
+    */
+    void loadFromSettings(QSettings &s, const QString &prefix = QString());
     /** @short Save the data into a QSettings instance */
-    void saveToSettings(QSettings &s) const;
+    void saveToSettings(QSettings &s, const QString &prefix = QString()) const;
 
 private:
     QList<ItemSenderIdentity> m_identities;

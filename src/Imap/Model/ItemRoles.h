@@ -252,6 +252,17 @@ enum {
     */
     RoleAttachmentContentDispositionMode,
 
+    /** @short Stable, immutable identifier of the account an item belongs to
+
+    Implemented by AccountsTreeModel for every item it exposes, including the
+    per-account root items. Never the user-visible name -- see RoleAccountDisplayName.
+    */
+    RoleAccountId,
+    /** @short User-visible, renameable name of the account an item belongs to */
+    RoleAccountDisplayName,
+    /** @short True for the per-account root items of AccountsTreeModel, false for mailboxes */
+    RoleIsAccountRoot,
+
     /** @short The very last role */
     RoleInvalidLastOne
 };

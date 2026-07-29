@@ -24,6 +24,7 @@
 #ifndef GUI_PROTOCOLLOGGERWIDGET_H
 #define GUI_PROTOCOLLOGGERWIDGET_H
 
+#include <QHash>
 #include <QMap>
 #include <QWidget>
 #include "Common/FileLogger.h"
@@ -37,6 +38,12 @@ class QTimer;
 
 namespace Common {
 class FileLogger;
+}
+
+namespace Imap {
+namespace Mailbox {
+class Model;
+}
 }
 
 namespace Gui {
@@ -65,6 +72,16 @@ public slots:
     /** @short A protocol handler wants to log something */
     void log(uint connectionId, Common::LogMessage message);
 
+    /** @short Start showing an account's traffic, labelling its tabs with @p accountLabel
+
+    The log stays global on purpose: one place to watch every connection, with each
+    tab saying which account it belongs to. Connection ids come from the
+    process-wide Common::ConnectionId, so they never collide between accounts.
+    */
+    void registerAccount(Imap::Mailbox::Model *model, const QString &accountLabel);
+    /** @short Stop showing an account's traffic, e.g. when it is removed */
+    void unregisterAccount(Imap::Mailbox::Model *model);
+
     void onConnectionClosed(uint connectionId, Imap::ConnectionState state);
 
     /** @short Enable/disable persistent logging */
@@ -85,6 +102,10 @@ signals:
 private:
     QTabWidget *tabs;
     QMap<uint, ConnectionLog> logs;
+    /** @short Which account each model belongs to, for labelling its tabs */
+    QHash<QObject *, QString> m_accountLabels;
+    /** @short Which account a connection turned out to belong to, remembered on first sight */
+    QHash<uint, QString> m_connectionAccounts;
     QPushButton *clearAll;
     bool loggingActive;
     QTimer *delayedDisplay;
